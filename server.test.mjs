@@ -2,6 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -9,21 +10,26 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { interval, match, message } from "./notify.mjs";
+import { create as createTranscriber } from "./transcribe.mjs";
 
 const SERVER = join(import.meta.dirname, "server.mjs");
 
-async function setup(t, before, args = [], dir = fs.mkdtempSync(join(tmpdir(), "herdr-ask-"))) {
+async function setup(t, before, args = [], dir = fs.mkdtempSync(join(tmpdir(), "herdr-ask-")), env = {}) {
   before?.(dir);
   const transport = new StdioClientTransport({
     command: process.execPath, args: [SERVER, ...args],
-    env: { ...process.env, HERDR_ASK_DIR: dir, HC_TERMINAL_ID: "t99" },
+    env: { ...process.env, HERDR_ASK_DIR: dir, HC_TERMINAL_ID: "t99", ...env },
+    stderr: "pipe",
   });
+  let errors = "";
+  transport.stderr.on("data", (d) => { errors += d; });
   const client = new Client({ name: "test", version: "1" });
   await client.connect(transport);
   t.after(async () => { await client.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   const list = (sub) => fs.readdirSync(join(dir, sub));
   return {
     dir, client, transport, list,
+    errors: () => errors,
     ask: (args, opts) => client.callTool({ name: "ask_human", arguments: args }, undefined, opts),
     questions: () => list("pending").map((n) => JSON.parse(fs.readFileSync(join(dir, "pending", n), "utf8"))),
     answer: (id, a) => fs.writeFileSync(join(dir, "answers", `${id}.json`), JSON.stringify(a)),
@@ -186,6 +192,10 @@ test("a bad config stops the server", () => {
     [["--notify-replies"], /--notify-replies/],
     [["--notify", "wacli", "--notify-replies", "--wacli-to", "123@g.us"], /one person/],
     [["--notify", "wacli", "--notify-replies", "--wacli-to", "Family"], /one person/],
+    [["--notify", "wacli", "--wacli-to", "1", "--notify-replies", "--transcribe-url", "http://x/v1"], /--transcribe-model/],
+    [["--notify", "wacli", "--wacli-to", "1", "--notify-replies", "--transcribe-url", "x", "--transcribe-model", "m"], /should look like/],
+    [["--notify", "wacli", "--wacli-to", "1", "--transcribe-url", "http://x/v1", "--transcribe-model", "m"], /--notify-replies/],
+    [["--transcribe-model", "m"], /--transcribe-url/],
   ]) {
     const r = spawnSync(process.execPath, [SERVER, ...args], { encoding: "utf8", timeout: 5000 });
     assert.equal(r.status, 1);
@@ -204,6 +214,7 @@ test("which replies count as an answer", () => {
   const reply = (text, quoted = null, at = 20_000) => ({ text, quoted, at });
   const merge = { status: "answered", choice: "Merge" }, wait = { status: "answered", choice: "Wait" };
   for (const [text, expected] of [["a", merge], ["B", wait], ["b)", wait], ["(A)", merge], ["wait", wait],
+    ["B.", wait], ["Letra B.", wait], ["a opção b", wait], ["Option A!", merge], ["Wait.", wait], ["be careful", { status: "answered", text: "be careful" }],
     ["C", { status: "answered", text: "C" }], ["after 6pm", { status: "answered", text: "after 6pm" }]]) {
     assert.deepEqual(match(q, reply(text, "Q"), sent), expected, text);
   }
@@ -232,11 +243,17 @@ function fakeChat(t) {
   const w = fakeWacli(t, `
     const lines = fs.readFileSync(log, "utf8").split("\\n").filter(Boolean).map((l) => JSON.parse(l));
     if (process.argv.includes("send")) console.log(JSON.stringify({ success: true, data: { sent: true, id: "M" + lines.filter((l) => l.includes("send")).length } }));
-    else { const inbox = fs.readFileSync(log + ".inbox", "utf8"); if (inbox === "fail") process.exit(1); console.log("notice\\n" + JSON.stringify({ success: true, data: { messages: JSON.parse(inbox) } })); }`);
+    else if (process.argv.includes("download")) {
+      const file = process.argv[process.argv.indexOf("--output") + 1];
+      fs.appendFileSync(log + ".files", file + "\\n");
+      fs.writeFileSync(file, "OggS fake");
+      console.log(JSON.stringify({ success: true, data: { bytes: 9 } }));
+    } else { const inbox = fs.readFileSync(log + ".inbox", "utf8"); if (inbox === "fail") process.exit(1); console.log("notice\\n" + JSON.stringify({ success: true, data: { messages: JSON.parse(inbox) } })); }`);
   const inbox = (messages) => fs.writeFileSync(`${w.log}.inbox`, typeof messages === "string" ? messages
     : JSON.stringify(messages.map((m) => ({ Timestamp: new Date().toISOString().replace(/\.\d+/, ""), FromMe: false, MediaType: "", ReactionToID: "", ...m }))));
   inbox([]);
-  return { ...w, inbox, reads: () => w.calls().filter((c) => c.includes("list")), sends: () => w.calls().filter((c) => c.includes("send")) };
+  const files = () => fs.existsSync(`${w.log}.files`) ? fs.readFileSync(`${w.log}.files`, "utf8").split("\n").filter(Boolean) : [];
+  return { ...w, inbox, files, texts: () => w.calls().filter((c) => c.includes("send")).map((c) => c.at(-1).slice("--message=".length)), reads: () => w.calls().filter((c) => c.includes("list")), sends: () => w.calls().filter((c) => c.includes("send")) };
 }
 const OPTIONS = [{ label: "Yes" }, { label: "No" }];
 
@@ -301,5 +318,124 @@ describe("replies", { concurrency: true }, () => {
     await sleep(6000);
     assert.equal(w.reads().length, 0);
     assert.match(w.sends()[0].at(-1), /Replies here aren't read/);
+  });
+});
+
+// A stand-in for a transcription service.
+async function fakeService(t, respond) {
+  const requests = [];
+  const http = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const form = await new Response(Buffer.concat(chunks), { headers: { "content-type": req.headers["content-type"] } }).formData();
+    requests.push({ url: req.url, auth: req.headers.authorization, form });
+    respond(res);
+  });
+  await new Promise((done) => http.listen(0, "127.0.0.1", done));
+  t.after(() => { http.closeAllConnections(); http.close(); });
+  return { requests, url: `http://127.0.0.1:${http.address().port}/v1` };
+}
+const says = (text) => (res) => res.end(JSON.stringify({ text }));
+const NOTE = { MsgID: "V1", MediaType: "audio", MimeType: "audio/ogg; codecs=opus", Text: "[Audio]", ChatJID: "15550100@s.whatsapp.net" };
+const UNUSABLE = /couldn't use your voice note/;
+
+test("the transcription request, its time limit and its errors", async (t) => {
+  const make = (url, extra) => createTranscriber({ "notify-replies": true, "transcribe-url": url, "transcribe-model": "m1", "transcribe-language": "pt" }, extra);
+  const audio = { bytes: Buffer.from("abc"), type: "audio/ogg; codecs=opus" };
+  const ok = await fakeService(t, says(" oi "));
+  assert.equal(await make(`${ok.url}/`, { key: "k1" })(audio), "oi");
+  const [{ url, auth, form }] = ok.requests;
+  assert.equal(url, "/v1/audio/transcriptions");
+  assert.equal(auth, "Bearer k1");
+  assert.deepEqual([form.get("model"), form.get("language"), form.get("file").name], ["m1", "pt", "voice.ogg"]);
+  assert.equal(await form.get("file").text(), "abc");
+  const slow = await fakeService(t, () => {});
+  await assert.rejects(make(slow.url, { timeout: 200 })(audio), { name: "TimeoutError" });
+  const bad = await fakeService(t, (res) => { res.statusCode = 401; res.end("bad key k1"); });
+  await assert.rejects(make(bad.url, { key: "k1" })(audio), (e) => e.code === "HTTP 401" && !String(e).includes("k1"));
+});
+
+describe("voice notes", { concurrency: true }, () => {
+  async function start(t, respond, { wrapped, transcribe = true, url } = {}) {
+    const w = fakeChat(t);
+    const service = await fakeService(t, respond);
+    let args = [...w.args, "--notify-replies"];
+    if (wrapped) {
+      // Like `docker exec name wacli`: cat and rm must go through the same prefix.
+      const script = join(w.log, "../wacli");
+      fs.writeFileSync(script, `#!/bin/sh\nexec ${args.at(-2)} "$@"\n`, { mode: 0o755 });
+      args[args.length - 2] = `env ${script}`;
+    }
+    if (transcribe) args.push("--transcribe-url", url ?? service.url, "--transcribe-model", "m1");
+    const s = await setup(t, undefined, args, undefined, { HERDR_ASK_TRANSCRIBE_KEY: "sekret" });
+    const call = s.ask({ question: "A", options: OPTIONS });
+    await until(() => s.questions()[0]?.notices.length === 1, 20_000);
+    const gone = () => w.files().every((f) => !fs.existsSync(f));
+    return { w, s, call, service, gone };
+  }
+
+  for (const wrapped of [false, true]) {
+    test(`a spoken option is picked${wrapped ? ", with a wrapped wacli" : ""}`, async (t) => {
+      const { w, call, service, gone } = await start(t, says("Letra B."), { wrapped });
+      w.inbox([{ ...NOTE, quoted_msg_id: "M1" }]);
+      assert.deepEqual(parse(await call), { status: "answered", choice: "No", voice: true });
+      await until(() => w.texts().length === 2);
+      assert.equal(w.texts()[1], 'Got it: "Letra B."');
+      assert.equal(await service.requests[0].form.get("file").text(), "OggS fake");
+      assert.equal(service.requests[0].auth, "Bearer sekret");
+      assert.equal(w.files().length, 1);
+      assert.ok(gone());
+    });
+  }
+
+  test("anything else spoken is the person's own answer", async (t) => {
+    const { w, call } = await start(t, says("depois das seis"));
+    w.inbox([{ ...NOTE, quoted_msg_id: "M1" }]);
+    assert.deepEqual(parse(await call), { status: "answered", text: "depois das seis", voice: true });
+  });
+
+  for (const [name, respond, options] of [
+    ["an error", (res) => { res.statusCode = 500; res.end("sekret"); }],
+    ["an empty transcript", says("  ")],
+    ["a service that's down", says(""), { url: "http://127.0.0.1:9/v1" }],
+    ["transcription off", says("B"), { transcribe: false }],
+  ]) {
+    test(`${name}: says so once, and a text reply still works`, async (t) => {
+      const { w, s, call, service, gone } = await start(t, respond, options);
+      w.inbox([{ ...NOTE, quoted_msg_id: "M1" }]);
+      await until(() => w.texts().length === 2, 20_000);
+      assert.match(w.texts()[1], UNUSABLE);
+      const seen = w.reads().length;
+      await until(() => w.reads().length > seen, 20_000);
+      await sleep(500);
+      assert.equal(w.texts().length, 2);
+      assert.ok(gone());
+      if (options?.transcribe === false) assert.deepEqual([service.requests.length, w.files().length], [0, 0]);
+      w.inbox([{ ...NOTE, quoted_msg_id: "M1" }, { Text: "a" }]);
+      assert.deepEqual(parse(await call), { status: "answered", choice: "Yes" });
+      assert.ok(!s.errors().includes("sekret"));
+    });
+  }
+
+  test("without a quote: one hint, and nothing is downloaded", async (t) => {
+    const { w, s, call, service } = await start(t, says("B"));
+    call.catch(() => {}); // Still open when the test ends.
+    w.inbox([{ ...NOTE }, { ...NOTE, MsgID: "V2" }, { ...NOTE, MsgID: "V3", quoted_msg_id: "OTHER" }]);
+    await until(() => w.texts().length === 2, 20_000);
+    assert.match(w.texts()[1], /swipe the question/);
+    await sleep(500);
+    assert.equal(w.texts().length, 2);
+    assert.deepEqual([service.requests.length, w.files().length, s.questions().length], [0, 0, 1]);
+  });
+
+  test("answering in Herdr during a transcription wins", async (t) => {
+    const { w, s, call, service, gone } = await start(t, (res) => setTimeout(() => says("B")(res), 1500));
+    w.inbox([{ ...NOTE, quoted_msg_id: "M1" }]);
+    await until(() => service.requests.length === 1, 20_000);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Yes" });
+    assert.deepEqual(parse(await call), { status: "answered", choice: "Yes" });
+    await sleep(2500);
+    assert.equal(w.texts().length, 1);
+    assert.ok(gone());
   });
 });

@@ -21,4 +21,6 @@ await Promise.all(samples.map(async (q, i) => {
   const r = await client.callTool({ name: "ask_human", arguments: q }, undefined, { timeout: 86400000 });
   console.log(q.question, "=>", r.content[0].text);
 }));
+// Leaves time for a confirmation such as "Got it" to be sent.
+if (process.argv.length > 3) await new Promise((r) => setTimeout(r, 8000));
 await client.close();

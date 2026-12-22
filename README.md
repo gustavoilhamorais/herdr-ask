@@ -69,8 +69,11 @@ It returns one of:
 ```json
 { "status": "answered", "choice": "Merge" }
 { "status": "answered", "text": "Merge after 6pm" }
+{ "status": "answered", "choice": "Merge", "voice": true }
 { "status": "dismissed" }
 ```
+
+`voice` means the answer was [spoken](#voice-notes), so it may contain transcription mistakes.
 
 ## Notifiers
 
@@ -102,12 +105,43 @@ With `--notify-replies`, you can answer from the notification or in Herdr. The f
 
 - **Reply to the message itself** (on WhatsApp, swipe it) with an option's letter or your own answer.
 - **A letter or option name on its own** also works, as long as no other question was waiting at the time.
-- Anything else you write in that chat is ignored, and so are voice notes and reactions.
+- Anything else you write in that chat is ignored, and so are reactions. For audio, see [Voice notes](#voice-notes).
 
 It checks for replies every 5 seconds at first. After every 10 checks without an answer the wait
 doubles, up to 5 minutes, so a late reply can take that long to arrive.
 
 **Anyone who can write from that account can answer your agent.** Only turn this on for a chat you control.
+
+### Voice notes
+
+You can also answer by voice, with any service that offers OpenAI's transcription API
+(`POST /audio/transcriptions`), on your machine or remote. Add these to `--notify-replies`:
+
+| Argument | Meaning |
+| --- | --- |
+| `--transcribe-url <url>` | The API's base, such as `http://127.0.0.1:8000/v1` or `https://api.openai.com/v1`. |
+| `--transcribe-model <name>` | The model, as that service names it. Required with the URL. |
+| `--transcribe-language <code>` | The language you speak, such as `en` or `pt`. Optional, but helps with short answers. |
+
+If the service needs a key, set it as `HERDR_ASK_TRANSCRIBE_KEY` in the `env` of your MCP config.
+
+**Swipe the question and reply to it with a voice note.** Say a letter ("B", "option B", "letra B"), an
+option's name, or your own answer. You get back `Got it: "…"` with what was understood.
+
+- If it can't be transcribed, or transcription is off, you get a message saying so and the question stays
+  open. Each voice note is tried once, up to 25 MB and 5 minutes of processing.
+- A voice note that isn't a reply to the question is never downloaded. If only one question was waiting,
+  you get one reminder to swipe.
+- **A remote service receives your voice.** With a local one, it stays on your machine.
+
+For a local service, [Speaches](https://github.com/speaches-ai/speaches) runs Whisper models. Start it,
+then download a model once:
+
+```sh
+curl -X POST http://127.0.0.1:8000/v1/models/deepdml/faster-whisper-large-v3-turbo-ct2
+```
+
+It listens on every network interface by default. Set `UVICORN_HOST=127.0.0.1` to keep it to your machine.
 
 ### WhatsApp (`wacli`)
 
@@ -123,6 +157,9 @@ WhatsApp may not alert you to messages sent from your own account, so send from 
 For replies, keep `wacli sync --follow` running on the sending account. `--wacli-to` must then be one
 person's number or JID, not a group or a name. Only that chat is read, in wacli's read-only mode.
 
+Voice notes go through a temporary file that is deleted right away. If `--wacli-command` ends in ` wacli`,
+as with `docker exec`, that file is inside the container, which then needs `cat` and `rm`.
+
 ### Add a notifier
 
 Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exports:
@@ -132,8 +169,10 @@ Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exp
 - `create(values)`: checks the arguments, throws if one is missing, and returns:
   - `async send(text)`: returns the message's id, or throws if it wasn't sent.
   - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
-    `{ text, quoted, at }`. `quoted` is the id of the message it replies to, or null, and `at` is in
-    milliseconds.
+    `{ id, text, quoted, at }`. `quoted` is the id of the message it replies to, or null, and `at` is in
+    milliseconds. A voice note has `audio` (anything truthy) instead of `text`.
+  - `async audio(reply)`, optional: downloads that voice note and returns `{ bytes, type }`, where `type` is
+    its MIME type.
 
 Read tokens and passwords from environment variables, not arguments: other programs can see arguments.
 
@@ -141,6 +180,7 @@ Read tokens and passwords from environment variables, not arguments: other progr
 
 - [x] WhatsApp, through wacli
 - [x] Answering from WhatsApp
+- [x] Voice notes
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord

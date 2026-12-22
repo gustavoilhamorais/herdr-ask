@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { configure, interval, match, message } from "./notify.mjs";
+import { alone, configure, interval, match, message } from "./notify.mjs";
 
 const ROOT = process.env.HERDR_ASK_DIR ?? join(homedir(), ".config/herdr-app/data/ask");
 const PENDING = join(ROOT, "pending");
@@ -84,19 +84,51 @@ async function notify(question, notifier, remote) {
 }
 
 // Looks for a reply until the question closes. Finding none and failing to look both slow it down.
-async function listen(question, { name, replies }, sent, remote) {
+async function listen(question, notifier, sent, remote) {
+  const { name, replies } = notifier;
   const { signal } = remote.stop;
+  const voice = { seen: new Set(), hinted: false };
   for (let attempt = 1; !signal.aborted; attempt++) {
     try {
       await sleep(interval(attempt), undefined, { signal });
       for (const reply of await replies(sent.since, signal)) {
-        remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
+        if (signal.aborted) return;
+        if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
+        else remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
+        if (remote.answer) return;
       }
-      if (remote.answer) return;
     } catch (e) {
       if (!signal.aborted) console.error(`herdr-ask: reading ${name} replies failed: ${e.code ?? e.name}`);
     }
   }
+}
+
+const UNUSABLE = "I couldn't use your voice note. Reply in text or answer in Herdr.";
+const HINT = "To answer with a voice note, swipe the question and reply to it.";
+
+// Only voice notes that reply to the question are downloaded and transcribed. Others may be private.
+async function hear(question, { name, send, audio }, reply, sent, remote, voice) {
+  if (voice.seen.has(reply.id)) return;
+  voice.seen.add(reply.id);
+  const tell = (text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
+
+  if (!reply.quoted || reply.quoted !== sent.id) {
+    if (reply.quoted || voice.hinted || !alone(reply, { ...sent, overlap: remote.overlap })) return;
+    voice.hinted = true;
+    tell(config.transcribe ? HINT : UNUSABLE);
+    return;
+  }
+  const { signal } = remote.stop;
+  let text = "";
+  try {
+    if (config.transcribe) text = await config.transcribe(await audio(reply), signal);
+  } catch (e) {
+    if (!signal.aborted) console.error(`herdr-ask: transcribing failed: ${e.code ?? e.cause?.code ?? e.name}`);
+  }
+  // Answered in Herdr meanwhile.
+  if (signal.aborted) return;
+  if (text) remote.answer ??= { ...match(question, { ...reply, text }, sent), voice: true };
+  tell(text ? `Got it: "${text}"` : UNUSABLE);
 }
 
 // Remembers when other questions, from any chat, were also waiting outside Herdr.
@@ -144,14 +176,15 @@ async function ask(input, signal) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.3.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.4.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:
     "Ask the person a question through a card in their Herdr sidebar and wait for the answer. " +
     "Use it when a decision is theirs to make. They can pick an option or type their own answer, " +
     "so don't add an \"Other\" option. The card is small and is read away from this chat: make the " +
-    "question stand on its own, and put needed background in context. It may take a long time to be answered.",
+    "question stand on its own, and put needed background in context. It may take a long time to be answered. " +
+    "voice: true means the answer was spoken and transcribed, so it may contain mistakes: ask again if it's unclear.",
   inputSchema: {
     question: z.string().trim().min(1).max(1000).describe("One clear, self-contained question"),
     context: z.string().trim().max(4000).optional().describe("Short background needed to decide"),
@@ -161,8 +194,8 @@ server.registerTool("ask_human", {
     })).max(6).optional().describe("Suggested answers, the recommended one first"),
   },
 }, async (input, { signal }) => {
-  const { status, choice, text } = await ask(input, signal);
-  return { content: [{ type: "text", text: JSON.stringify({ status, choice, text }) }] };
+  const { status, choice, text, voice } = await ask(input, signal);
+  return { content: [{ type: "text", text: JSON.stringify({ status, choice, text, voice }) }] };
 });
 
 process.on("exit", () => { for (const id of [...mine]) forget(id); });

@@ -6,7 +6,8 @@ sidebar. Pick an option or type your own answer, and it goes back to the agent.
 It has two parts:
 
 - **An MCP server** (`server.mjs`) with one tool for agents, `ask_human`. It can also answer
-  [Claude Code's own question form](#replace-claude-codes-question-form).
+  [Claude Code's own question form](#replace-claude-codes-question-form), and its
+  [permission prompts and plans](#approve-permissions-and-plans).
 - **A Herdr mod** (`mod/ask`) that draws the card.
 
 They talk through files in `~/.config/herdr-app/data/ask`, on your machine only. If you turn on a
@@ -86,7 +87,42 @@ instead, and to your [notifier](#notifiers) if you have one. Add it to the same 
 - Each question needs an option marked "(Recommended)". If one is missing, Claude is told to add it and ask again.
 - Dismissing a question ends the form, and Claude is told not to ask it again.
 - The normal form still appears if the server isn't connected, or if the options have previews.
-- Permission prompts and plan approvals aren't covered.
+
+### Approve permissions and plans
+
+These hooks show Claude Code's permission prompts and plan approvals on the card too, and send them to your
+[notifier](#notifiers). Add them next to `PreToolUse`, inside `hooks`:
+
+```json
+"PermissionRequest": [{ "matcher": "*", "hooks": [{
+  "type": "mcp_tool", "server": "herdr-ask", "tool": "answer_permission", "timeout": 86400,
+  "input": { "tool_name": "${tool_name}", "tool_input": "${tool_input}", "permission_suggestions": "${permission_suggestions}", "agent_id": "${agent_id}" }
+}] }],
+"PostToolUse": [{ "matcher": "*", "hooks": [{
+  "type": "mcp_tool", "server": "herdr-ask", "tool": "close_permission",
+  "input": { "tool_name": "${tool_name}", "tool_input": "${tool_input}", "agent_id": "${agent_id}" }
+}] }],
+"PostToolUseFailure": [{ "matcher": "*", "hooks": [{
+  "type": "mcp_tool", "server": "herdr-ask", "tool": "close_permission",
+  "input": { "tool_name": "${tool_name}", "tool_input": "${tool_input}", "agent_id": "${agent_id}" }
+}] }],
+"Stop": [{ "hooks": [{ "type": "mcp_tool", "server": "herdr-ask", "tool": "close_permission", "input": {} }] }],
+"SubagentStop": [{ "hooks": [{ "type": "mcp_tool", "server": "herdr-ask", "tool": "close_permission", "input": { "agent_id": "${agent_id}" } }] }]
+```
+
+| | A, or 👍 | B | C |
+| --- | --- | --- | --- |
+| Permission | Allow once | Deny | Allow, and don't ask again |
+| Plan | Approve, edits still ask | Keep planning | Approve, accept edits |
+
+- **Any other answer is a no**, and Claude is told what you said. A plain "yes", "ok" or "sim" counts as A, and "no" or "não" as B.
+- "Don't ask again" is Claude Code's own suggestion. The card shows what it allows and where it's saved. It's missing when
+  Claude Code suggests nothing, or something herdr-ask doesn't know.
+- The terminal shows its prompt too, and the first answer wins. **Decide in terminal** closes the card.
+- `PermissionRequest` does the work. The other hooks close the card when you answer in the terminal. If you say yes there, the
+  card stays until the tool finishes. If you say no with a comment, it stays until Claude's turn ends.
+- Your deny rules still apply, whatever you answer.
+- Auto mode isn't offered for plans. Choose it in the terminal.
 
 Tested with Claude Code 2.1.354.
 
@@ -130,6 +166,8 @@ A notifier tells you elsewhere that a question is waiting. It's off unless you a
 
 - **The question, its options and the project folder's name leave your machine.** `context` stays out by
   default because it may hold private details.
+- **For [permissions and plans](#approve-permissions-and-plans), so do the whole command, file change or plan**, even without
+  `--notify-context`, so that you can see what you're approving. Long ones take several messages.
 - Each question is sent once, and not at all if you answer or dismiss it first. The card stays open and
   shows whether the message was sent. Failed sends aren't retried.
 - It's one-way unless you add `--notify-replies`.
@@ -145,6 +183,13 @@ With `--notify-replies`, you can answer from the notification or in Herdr. The f
 - **A letter or option name on its own** also works, as long as no other question was waiting at the time.
 - Anything else you write in that chat is ignored. For audio, see [Voice notes](#voice-notes).
 
+[Permissions and plans](#approve-permissions-and-plans) are stricter: only a reply to the message or a 👍 counts, never a
+letter on its own. If it took several messages, react to the last one. After you answer one from there, the next is
+sent right away instead of after `--notify-after`, until you answer something in Herdr or the terminal.
+
+Each waiting question needs its own answer. After a 👍, or any answer to a permission or plan, you get back what was
+understood and how many others are still waiting. In a form, the next question arrives instead.
+
 Some questions from [Claude Code's form](#replace-claude-codes-question-form) accept more than one option.
 Reply to those with several letters, like `A, B`.
 
@@ -153,7 +198,8 @@ Other reactions aren't answers, and neither is 👍 when nothing is recommended.
 It checks for replies every 5 seconds at first. After every 10 checks without an answer the wait
 doubles, up to 5 minutes, so a late reply can take that long to arrive.
 
-**Anyone who can write from that account can answer your agent.** Only turn this on for a chat you control.
+**Anyone who can write from that account can answer your agent, and approve commands on your machine if you added those
+hooks.** Only turn this on for a chat you control.
 
 ### Reply from somewhere else
 
@@ -218,6 +264,8 @@ Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`, removi
 
 - `label`: the name shown on the card.
 - `options`: its arguments, in the format of Node's `util.parseArgs`, prefixed with its name.
+- `format(markdown)`, optional: turns Markdown into the service's own formatting. Every message goes through it.
+- `limit`, optional: the most characters a message should have. Longer ones are split.
 - `create(values)`: checks the arguments, throws if one is missing, and returns:
   - `async send(text)`: returns the message's id, or throws if it wasn't sent.
   - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
@@ -237,6 +285,7 @@ Read tokens and passwords from environment variables, not arguments: other progr
 - [x] Choosing on the card where to reply from
 - [x] Picking the recommended option with 👍
 - [x] Replacing Claude Code's question form
+- [x] Approving permissions and plans
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord
@@ -256,7 +305,7 @@ Read tokens and passwords from environment variables, not arguments: other progr
 ```sh
 npm test                                         # the server
 herdr-app check ~/.config/herdr-app/mods/ask     # the mod
-node try.mjs                                     # sends three sample questions to your sidebar
+node try.mjs                                     # sends sample questions, a permission and a plan
 node try.mjs 2 --notify wacli --notify-after 5s --wacli-to 15550100   # one question, with a notifier
 ```
 

@@ -1,7 +1,7 @@
 // Questions agents ask through the herdr-ask MCP server.
 // It writes data/ask/pending/<id>.json and waits for data/ask/answers/<id>.json.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import * as fs from "fs/promises";
 import {
   agents, appHome, checking, closeOverlay, layout, openOverlay, playSound, props,
@@ -19,6 +19,10 @@ const SAMPLE = {
   notices: [{ label: "WhatsApp", ok: true, at: 0 }, { label: "Slack", ok: false, at: 0 }],
   recommended: ["Merge"],
   places: [{ name: "wacli", label: "WhatsApp", ready: true }, { name: "slack", label: "Slack", ready: false }],
+};
+const APPROVAL = {
+  id: "approval", kind: "permission", question: "Run this command?", detail: "Runs the tests\n\n```sh\nnpm test\n```", terminal: "t0", cwd: "/tmp/sample",
+  options: [{ label: "Allow once" }, { label: "Deny" }], recommended: ["Allow once"], created_at: 1, notices: [],
 };
 
 function find(node, id) {
@@ -39,7 +43,7 @@ const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? 250;
 
 export default class Ask extends View {
   init(_props, cx) {
-    this.queue = checking() ? [SAMPLE] : [];
+    this.queue = checking() ? [SAMPLE, APPROVAL] : [];
     this.answered = new Set();
     this.heard = new Set();
     this.error = null;
@@ -128,8 +132,11 @@ export default class Ask extends View {
   }
 
   render() {
-    const q = this.queue[0];
-    if (!q) return div();
+    if (checking()) return v_flex().children([...this.queue.map((q) => this.card(q, false)), this.card(APPROVAL, true)]);
+    return this.queue.length ? this.card(this.queue[0], Boolean(props()?.wide)) : div();
+  }
+
+  card(q, wide) {
     const t = theme();
     const overlay = props()?.overlay;
     const width = sidebarWidth();
@@ -149,13 +156,15 @@ export default class Ask extends View {
     const ready = Boolean(this.typed.trim()) || this.picked.size > 0;
     const place = (q.places ?? []).find((p) => p.ready && p.name === this.place);
 
-    return v_flex().id("ask").w(overlay ? 420 : width - 26).p(10).gap(8).text_color(t.foreground)
+    return v_flex().id("ask").w(wide ? 760 : overlay ? 420 : width - 26).p(10).gap(8).text_color(t.foreground)
       .child(h_flex().gap(6).items_center()
         .child(div().size(7).rounded_full().flex_none().bg(t.blocked))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(q.step ? `${from} \u00b7 question ${q.step.number} of ${q.step.of}` : from))
         .when(this.queue.length > 1, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`1 of ${this.queue.length}`))))
-      .child(v_flex().id(`ask-body-${q.id}`).max_h(300).overflow_y_scrollbar().gap(6)
+      .child(v_flex().id(`ask-body-${q.id}`).max_h(wide ? 560 : 300).overflow_y_scrollbar().gap(6)
         .child(div().text_size(13).font_semibold().child(q.question))
+        // Raw HTML shows as text, so nothing in a command or plan can be hidden.
+        .when(Boolean(q.detail), (el) => el.child(div().flex_none().text_size(wide ? 13 : 12).child(TextView.markdown(`ask-detail-${q.id}`, q.detail).raw_html(false).selectable(true))))
         .when(Boolean(q.context), (el) => el.child(div().text_size(12).text_color(t.muted).child(q.context)))
         .children((q.options ?? []).map((o, i) => v_flex().id(`ask-${q.id}-${i}`).flex_none().px(9).py(6).gap(1).rounded(8)
           .border_1().border_color(this.picked.has(o.label) ? t.accent : t.border).bg(this.picked.has(o.label) ? t.hover : t.raised).cursor_pointer().hover((s) => s.bg(t.hover).border_color(t.accent))
@@ -166,8 +175,9 @@ export default class Ask extends View {
           })
           .child(h_flex().gap(6).items_start().justify_between()
             .child(div().flex_1().min_w(0).text_size(12.5).font_medium().child(`${this.picked.has(o.label) ? "\u2713 " : ""}${o.label}`))
-            .when(Boolean(q.recommended?.includes(o.label)), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).child("Recommended"))))
+            .when(Boolean(!q.kind && q.recommended?.includes(o.label)), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).child("Recommended"))))
           .when(Boolean(o.description), (el) => el.child(div().text_size(11).text_color(t.muted).child(o.description))))))
+      .when(Boolean(q.kind), (el) => el.child(div().text_size(11).text_color(t.muted).child("Typing an answer says no and tells the agent why")))
       .when(Boolean(q.multiple), (el) => el.child(div().text_size(11).text_color(t.muted).child("Pick one or more, then Send")))
       .child(h_flex().gap(6).items_center()
         // Stopping the press also stops the focus, so this focuses the input itself.
@@ -208,6 +218,10 @@ export default class Ask extends View {
           run("agent.focus", { terminal: q.terminal });
           if (overlay) closeOverlay(overlay);
         }) : div())
-        .child(link("ask-dismiss", "Dismiss", (_e, cx) => this.answer(q, { status: "dismissed" }, cx))));
+        .when(Boolean(q.detail) && !wide, (el) => el.child(link("ask-wide", "Open larger", () => {
+          openOverlay({ mod: "ask", kind: "dialog", width: 760, props: { wide: true } });
+          if (overlay) closeOverlay(overlay);
+        })))
+        .child(link("ask-dismiss", q.kind ? "Decide in terminal" : "Dismiss", (_e, cx) => this.answer(q, { status: "dismissed" }, cx))));
   }
 }

@@ -9,7 +9,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-import { interval, match, message } from "./notify.mjs";
+import { answerPermission, settled } from "./approval.mjs";
+import { split } from "./markdown.mjs";
+import { interval, match, messages } from "./notify.mjs";
+import { format } from "./notifiers/whatsapp.mjs";
 import { create as createTranscriber } from "./transcribe.mjs";
 
 const SERVER = join(import.meta.dirname, "server.mjs");
@@ -32,6 +35,8 @@ async function setup(t, before, args = [], dir = fs.mkdtempSync(join(tmpdir(), "
     errors: () => errors,
     ask: (args, opts) => client.callTool({ name: "ask_human", arguments: args.options ? { recommended: args.options[0].label, ...args } : args }, undefined, opts),
     form: (tool_input, opts) => client.callTool({ name: "answer_form", arguments: { tool_input } }, undefined, opts),
+    permit: (args, opts) => client.callTool({ name: "answer_permission", arguments: args }, undefined, opts),
+    close: (args) => client.callTool({ name: "close_permission", arguments: args }),
     questions: () => list("pending").map((n) => JSON.parse(fs.readFileSync(join(dir, "pending", n), "utf8"))),
     answer: (id, a) => fs.writeFileSync(join(dir, "answers", `${id}.json`), JSON.stringify(a)),
   };
@@ -130,7 +135,7 @@ test("an ignored question is sent once and can still be answered", async (t) => 
   const args = w.calls()[0];
   assert.deepEqual(args.slice(0, -1), ["--json", "send", "text", "--to", "15550100", "--no-preview"]);
   assert.ok(args.at(-1).startsWith("--message=") && args.at(-1).includes(TRICKY));
-  assert.ok(args.at(-1).includes("- Yes (recommended): do it"));
+  assert.ok(args.at(-1).includes("- Yes _(recommended)_: do it"));
   assert.ok(!args.at(-1).includes("secret"));
   s.answer(s.questions()[0].id, { status: "answered", choice: "Yes" });
   assert.equal(parse(await call).choice, "Yes");
@@ -211,7 +216,7 @@ test("checks for replies slow down from 5 s to 5 min", () => {
 
 test("which replies count as an answer", () => {
   const q = { question: "Merge?", cwd: "/x/app", options: [{ label: "Merge" }, { label: "Wait" }] };
-  const sent = { id: "Q", since: 10_500 };
+  const sent = { ids: ["Q"], since: 10_500 };
   const reply = (text, quoted = null, at = 20_000) => ({ text, quoted, at });
   const merge = { status: "answered", choice: "Merge" }, wait = { status: "answered", choice: "Wait" };
   for (const [text, expected] of [["a", merge], ["B", wait], ["b)", wait], ["(A)", merge], ["wait", wait],
@@ -236,7 +241,7 @@ test("which replies count as an answer", () => {
   const swapped = { ...q, options: [{ label: "B" }, { label: "A" }] };
   assert.deepEqual(match(swapped, reply("b", "Q"), sent), { status: "answered", text: "b" });
   assert.equal(match(swapped, reply("b"), sent), null);
-  assert.match(message(q, { replies: true }), /A\) Merge\nB\) Wait\n\nReply to this message/);
+  assert.match(messages(q, { replies: true })[0], /\*\*A\)\*\* Merge\n\*\*B\)\*\* Wait\n\n_Reply to this message/);
 });
 
 // Sends get the ids M1, M2...; reads return what the test put in `inbox`.
@@ -518,7 +523,7 @@ test("a thumbs up picks the recommended option; other reactions get one hint", a
   const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
   const call = s.ask({ question: "A", options: OPTIONS, recommended: "No" });
   await until(() => s.questions()[0]?.notices.length === 1);
-  assert.match(w.texts()[0], /B\) No \(recommended\)[^]*React with 👍/);
+  assert.match(w.texts()[0], /\*B\)\* No _\(recommended\)_[^]*React with 👍/);
   w.inbox([react("R0", "OTHER"), react("R1", "M1", ""), react("R2", "M1", "❤️"), react("R3", "M1", "😂")]);
   await until(() => w.reads().length === 2, 20_000);
   await sleep(500);
@@ -540,7 +545,7 @@ test("a recommendation is required with options, and must be one of them", async
 
 test("picking several from a message", () => {
   const q = { cwd: "/x", question: "Q", multiple: true, recommended: ["Lint", "Docs"], options: [{ label: "Lint" }, { label: "Unit tests" }, { label: "Docs" }] };
-  const sent = { id: "M1", since: 0 };
+  const sent = { ids: ["M1"], since: 0 };
   const said = (text, quoted = null) => match(q, { text, quoted, at: 1000 }, sent);
   const choices = (...labels) => ({ status: "answered", choices: labels });
   for (const text of ["a, c", "A C", "a e c", "A and C.", "ac".split("").join("\n"), "Docs, lint"]) assert.deepEqual(said(text), choices("Lint", "Docs"), text);
@@ -550,7 +555,7 @@ test("picking several from a message", () => {
   assert.deepEqual(said("a, but later", "M1"), { status: "answered", text: "a, but later" });
   assert.deepEqual(match(q, { reaction: "👍", quoted: "M1", at: 1000 }, sent), choices("Lint", "Docs"));
   assert.equal(match(q, { reaction: "👍", quoted: "M2", at: 1000 }, sent), null);
-  assert.match(message(q, { replies: true }), /one or more letters/);
+  assert.match(messages(q, { replies: true })[0], /one or more letters/);
 });
 
 describe("Claude Code's question form", { concurrency: true }, () => {
@@ -609,5 +614,205 @@ describe("Claude Code's question form", { concurrency: true }, () => {
     assert.equal(s.questions()[0].moved, "wacli");
     w.inbox([react("R1", "M1"), react("R2", "M2")]);
     assert.deepEqual(out(await call).updatedInput.answers, { "One?": "Keep (Recommended)", "Two?": "Keep (Recommended)" });
+  });
+});
+
+const RULE = { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm *" }], behavior: "allow", destination: "localSettings" };
+const PLAN_INPUT = { plan: "# Plan\n\nDo it.", planFilePath: "/p.md" };
+
+test("what each answer to a permission or plan tells Claude Code", async () => {
+  // As the hook sends them: objects as JSON text, missing values as "".
+  const run = async (answer, request = {}) => {
+    let asked;
+    const out = await answerPermission({ tool_name: "Bash", tool_input: JSON.stringify({ command: "npm test" }), permission_suggestions: JSON.stringify([RULE]), agent_id: "", ...request },
+      async (q) => { asked = q; return { status: "answered", ...answer }; });
+    return { asked, out, decision: out.hookSpecificOutput?.decision };
+  };
+  const plan = { tool_name: "ExitPlanMode", tool_input: JSON.stringify(PLAN_INPUT), permission_suggestions: "" };
+  const once = await run({ choice: "Allow once" });
+  assert.deepEqual(once.out, { hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "allow" } } });
+  assert.deepEqual(once.asked.options.map((o) => o.label), ["Allow once", "Deny", "Allow, and don't ask again"]);
+  assert.equal(once.asked.options[2].description, "allows `Bash(npm *)` in this project, for you");
+  assert.deepEqual(once.asked.recommended, ["Allow once"]);
+  assert.deepEqual((await run({ choice: "Allow, and don't ask again" })).decision, { behavior: "allow", updatedPermissions: [RULE] });
+  assert.equal((await run({ choice: "Deny" })).decision.behavior, "deny");
+  for (const text of ["Sim.", "yes", "OK!"]) assert.deepEqual((await run({ text })).decision, { behavior: "allow" }, text);
+  assert.match((await run({ text: "não" })).decision.message, /denied/);
+  const spoken = (await run({ text: "yes, but use pnpm", voice: true })).decision;
+  assert.equal(spoken.behavior, "deny");
+  assert.match(spoken.message, /transcribed.*yes, but use pnpm/);
+
+  for (const [choice, mode] of [["Approve, edits still ask", "default"], ["Approve, accept edits", "acceptEdits"]]) {
+    assert.deepEqual((await run({ choice }, plan)).decision, { behavior: "allow", updatedInput: PLAN_INPUT, updatedPermissions: [{ type: "setMode", mode, destination: "session" }] });
+  }
+  assert.equal((await run({ choice: "Keep planning" }, plan)).decision.behavior, "deny");
+  assert.match((await run({ text: "add tests" }, plan)).decision.message, /changes to the plan.*add tests/);
+
+  // Left to the terminal.
+  assert.deepEqual((await run({ status: "dismissed" })).out, {});
+  for (const request of [{ tool_name: "AskUserQuestion" }, { tool_name: "mcp__herdr-ask__ask_human" }, { tool_input: "{nope" }, { ...plan, tool_input: "{}" }]) {
+    const { asked, out } = await run({ choice: "Allow once" }, request);
+    assert.deepEqual([asked, out], [undefined, {}]);
+  }
+  // Nothing that lasts is offered unless all of it is understood.
+  for (const bad of [{ ...RULE, behavior: "deny" }, { ...RULE, destination: "moon" }, { type: "setMode", mode: "bypassPermissions", destination: "session" }, { type: "new" }]) {
+    assert.equal((await run({ choice: "Deny" }, { permission_suggestions: JSON.stringify([RULE, bad]) })).asked.options.length, 2);
+  }
+});
+
+test("a permission shows all of what would run, and can't disguise it", async () => {
+  const detail = async (tool_name, tool_input) => { let d; await answerPermission({ tool_name, tool_input }, async (q) => { d = q.detail; return {}; }); return d; };
+  assert.equal(await detail("Bash", { command: "ls", description: "Lists" }), "Lists\n\n```sh\nls\n```");
+  assert.match(await detail("Bash", { command: "ls", dangerouslyDisableSandbox: true }), /dangerouslyDisableSandbox/);
+  assert.equal(await detail("Bash", { command: "a\n```\nb\u202e\u200b" }), "````sh\na\n```\nb\\u{202e}\\u{200b}\n````");
+  assert.equal(await detail("Edit", { file_path: "/a", old_string: "x\ny", new_string: "z" }), "`/a`\n\n```diff\n- x\n- y\n+ z\n```");
+  assert.equal(await detail("Write", { file_path: "/a", content: "hi" }), "`/a`\n\n```\nhi\n```");
+  assert.match(await detail("mcp__x__y", { n: 1 }), /```json\n\{\n {2}"n": 1/);
+});
+
+test("long text is split without losing anything or breaking code blocks", () => {
+  const plan = Array.from({ length: 30 }, (_, i) => `## Part ${i}\n\n${"word ".repeat(20)}\n\n\`\`\`sh\n${`run ${i}\n`.repeat(i * 4)}\`\`\``).join("\n\n");
+  const parts = split(plan, 500);
+  const bare = (text) => text.split("\n").filter((l) => !l.startsWith("```")).join("").replace(/\s/g, "");
+  assert.ok(parts.length > 5 && parts.every((p) => p.length <= 500));
+  assert.equal(parts.map(bare).join(""), bare(plan));
+  for (const p of parts) assert.equal(p.split("\n").filter((l) => l.startsWith("```")).length % 2, 0);
+  const wall = "x".repeat(1999) + "😀".repeat(500);
+  assert.equal(split(wall, 500).join(""), wall);
+
+  const q = { kind: "plan", cwd: "/x/app", question: "Approve this plan?", detail: plan, options: [{ label: "Approve" }, { label: "Keep planning" }], recommended: ["Approve"] };
+  const sent = messages(q, { replies: true, limit: 500 });
+  assert.ok(sent.every((p) => p.length <= 500));
+  assert.match(sent[0], new RegExp(`^_\\(1/${sent.length}\\)_\n\\*\\*An agent is waiting`));
+  assert.match(sent.at(-1), /Approve this plan\?[^]*\*\*A\)\*\* Approve\n\*\*B\)\*\* Keep planning/);
+  assert.equal(messages({ ...q, detail: "short" }, { replies: true, limit: 4000 }).length, 1);
+  // An unclosed block would swallow the options.
+  assert.match(messages({ ...q, detail: "```\nx" }, { replies: true })[0], /```\nx\n```\n\n\*\*Approve/);
+});
+
+test("Markdown becomes WhatsApp's formatting", () => {
+  for (const [markdown, expected] of [
+    ["# Title **x**", "*Title x*"], ["**b** *i* ***bi*** ~~s~~ `c*c*`", "*b* _i_ *_bi_* ~s~ `c*c*`"],
+    ["a_b_c 2 * 3 * 4 \\*", "a_b_c 2 * 3 * 4 *"], ["[site](https://a.b) [https://a.b](https://a.b)", "site (https://a.b) https://a.b"],
+    ["* a\n  + b\n- [ ] c\n- [x] d\n1. e\n> f", "- a\n  - b\n- ☐ c\n- ☑ d\n1. e\n> f"], ["---", "———"],
+    ["```js\n**x**\n```", "```\n**x**\n```"], ["````\n```\n````", "```\n`\u200b`\u200b`\n```"], ["`` a`b ``", "``` a`b ```"],
+    ["| a | b |\n| --- | --- |\n| **1** | long |\n\nend", "```\na | b\n1 | long\n```\n\nend"],
+  ]) assert.equal(format(markdown), expected);
+});
+
+test("which event means a prompt was decided in the terminal", () => {
+  const request = { tool_name: "Bash", tool_input: '{"command":"a","description":"b"}', agent_id: "" };
+  assert.ok(settled(request, { tool_name: "Bash", tool_input: '{"description":"b","command":"a"}', agent_id: "" }));
+  assert.ok(settled(request, {}));
+  assert.ok(!settled(request, { tool_name: "Bash", tool_input: '{"command":"c"}' }));
+  assert.ok(!settled(request, { agent_id: "sub" }));
+  assert.ok(settled({ tool_name: "ExitPlanMode", tool_input: '{"plan":"x"}' }, { tool_name: "ExitPlanMode", tool_input: "{}" }));
+});
+
+describe("permissions and plans", { concurrency: true }, () => {
+  const LS = { tool_name: "Bash", tool_input: { command: "ls" }, permission_suggestions: [RULE] };
+  const decision = (r) => parse(r).hookSpecificOutput.decision;
+
+  test("answered in Herdr, or withdrawn when decided in the terminal", async (t) => {
+    const s = await setup(t);
+    const { tools } = await s.client.listTools();
+    for (const name of ["answer_permission", "close_permission"]) assert.deepEqual(tools.find((x) => x.name === name)._meta, { ui: { visibility: ["app"] } });
+    const call = s.permit(LS);
+    await until(() => s.questions().length === 1);
+    assert.deepEqual([s.questions()[0].kind, s.questions()[0].detail], ["permission", "```sh\nls\n```"]);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Allow once" });
+    assert.deepEqual(decision(await call), { behavior: "allow" });
+
+    const a = s.permit(LS), b = s.permit({ ...LS, agent_id: "sub" });
+    await until(() => s.questions().length === 2);
+    await s.close({ tool_name: "Bash", tool_input: { command: "other" } });
+    await s.close({ tool_name: "Bash", tool_input: { command: "ls" }, agent_id: "" });
+    assert.deepEqual(parse(await a), {});
+    assert.equal(s.questions().length, 1);
+    await s.close({ agent_id: "sub" });
+    assert.deepEqual(parse(await b), {});
+    assert.deepEqual(s.list("pending"), []);
+  });
+
+  test("a stray letter doesn't approve; a thumbs up does, and the next one is sent at once", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-after", "2s", "--notify-replies"]);
+    const call = s.permit(LS);
+    await until(() => s.questions()[0]?.notices.length === 1);
+    assert.match(w.texts()[0], /^\*An agent is waiting for you\*[^]*```\nls\n```[^]*\*C\)\* Allow, and don't ask again: allows `Bash\(npm \*\)`/);
+    w.inbox([{ Text: "a" }]);
+    await until(() => w.texts().length === 2, 20_000);
+    assert.match(w.texts()[1], /swipe the message/);
+    assert.equal(s.questions().length, 1);
+    w.inbox([{ Text: "a" }, react("R1", "M1")]);
+    assert.deepEqual(decision(await call), { behavior: "allow" });
+    await until(() => w.texts().length === 3);
+    assert.equal(w.texts()[2], "Got it: *Allow once*\nRun this command?");
+    const start = Date.now(), next = s.permit(LS);
+    await until(() => w.texts().length === 4);
+    assert.ok(Date.now() - start < 1500);
+    await until(() => s.questions()[0]?.notices.length === 1);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Deny" });
+    assert.equal(decision(await next).behavior, "deny");
+    s.permit(LS).catch(() => {});
+    await sleep(1200);
+    assert.equal(w.texts().length, 4); // Back in Herdr, so it waits again.
+  });
+
+  test("a long plan: thumbs up counts on the last message only, a reply on any", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.permit({ tool_name: "ExitPlanMode", tool_input: { plan: "A paragraph.\n\n".repeat(700) } });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    const n = w.texts().length;
+    assert.ok(n >= 3);
+    assert.match(w.texts()[n - 1], /\*A\)\* Approve, edits still ask/);
+    w.inbox([react("R1", "M1")]);
+    await until(() => w.texts().length === n + 1, 20_000);
+    assert.match(w.texts()[n], /last message/);
+    assert.equal(s.questions().length, 1);
+    w.inbox([react("R1", "M1"), { Text: "shorter please", quoted_msg_id: "M1" }]);
+    assert.match(decision(await call).message, /shorter please/);
+    await until(() => w.texts().length === n + 2);
+    assert.equal(w.texts()[n + 1], 'Got it: *No*, and the agent was told "shorter please"\nApprove this plan?');
+  });
+
+  test("two waiting: the confirmation says which was answered and that one is left", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const plan = s.permit({ tool_name: "ExitPlanMode", tool_input: { plan: "Short." } });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    const command = s.permit(LS);
+    await until(() => s.questions().length === 2 && s.questions().every((q) => q.notices.length === 1));
+    w.inbox([react("R1", "M1")]);
+    assert.equal(decision(await plan).behavior, "allow");
+    await until(() => w.texts().length === 3);
+    assert.equal(w.texts()[2], "Got it: *Approve, edits still ask*\nApprove this plan?\n\n*1 more is still waiting for your answer.*");
+    w.inbox([react("R1", "M1"), { Text: "sim", quoted_msg_id: "M2" }]);
+    assert.deepEqual(decision(await command), { behavior: "allow" });
+    await until(() => w.texts().length === 4);
+    assert.equal(w.texts()[3], "Got it: *Allow once*\nRun this command?");
+  });
+
+  test("a part that can't be sent: no options are sent, and the card still works", async (t) => {
+    const w = fakeWacli(t, `const n = fs.readFileSync(log, "utf8").split("\\n").length - 1; if (n > 1) process.exit(1); console.log('{"success":true,"data":{"id":"M1"}}')`);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.permit({ tool_name: "ExitPlanMode", tool_input: { plan: "A paragraph.\n\n".repeat(700) } });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    assert.equal(s.questions()[0].notices[0].ok, false);
+    assert.equal(w.calls().length, 2);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Keep planning" });
+    assert.equal(decision(await call).behavior, "deny");
+  });
+
+  test("answered while it's being sent: the rest isn't sent", async (t) => {
+    const w = fakeWacli(t, `setTimeout(() => console.log('{"success":true,"data":{"id":"M1"}}'), 1000)`);
+    const s = await setup(t, undefined, w.args);
+    const call = s.permit({ tool_name: "ExitPlanMode", tool_input: { plan: "A paragraph.\n\n".repeat(700) } });
+    await until(() => w.calls().length === 1);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Keep planning" });
+    await call;
+    await sleep(2000);
+    assert.equal(w.calls().length, 1);
   });
 });

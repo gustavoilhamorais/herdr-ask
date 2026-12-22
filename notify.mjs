@@ -1,7 +1,8 @@
 // Notifiers: where a question goes when nobody answers it in Herdr.
-// To add one, create notifiers/<name>.mjs with `label`, `options` and `create`, and list it here.
+// To add one, create notifiers/<name>.mjs (see the README) and list it here.
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
+import { openFence, split } from "./markdown.mjs";
 import * as wacli from "./notifiers/wacli.mjs";
 import * as transcription from "./transcribe.mjs";
 
@@ -32,7 +33,8 @@ export function configure(argv) {
   const notifiers = [...new Set(values.notify)].map((name) => {
     if (!Object.hasOwn(NOTIFIERS, name)) throw new Error(`unknown notifier "${name}" (available: ${Object.keys(NOTIFIERS).join(", ")})`);
     const { send, replies, audio } = NOTIFIERS[name].create(values);
-    return { name, label: NOTIFIERS[name].label, send, audio, replies: values["notify-replies"] ? replies : undefined };
+    const { label, limit = Infinity, format = (text) => text } = NOTIFIERS[name];
+    return { name, label, limit, send: (markdown) => send(format(markdown)), audio, replies: values["notify-replies"] ? replies : undefined };
   });
   if (values["notify-replies"] && !notifiers.some((n) => n.replies)) {
     throw new Error("--notify-replies needs a notifier that can read replies, such as --notify wacli");
@@ -52,22 +54,37 @@ export function configure(argv) {
 
 const letter = (index) => String.fromCharCode(65 + index);
 
-export function message(question, { context, replies, moved }) {
+/** The question as Markdown messages of up to `limit` characters. The last one has the options and how to answer. */
+export function messages(question, { context, replies, moved, limit = Infinity }) {
   const here = moved ? "." : ", or answer in Herdr.";
   const step = question.step ? `, question ${question.step.number} of ${question.step.of}` : "";
-  const parts = [`An agent is waiting for you (${basename(question.cwd)}${step})`, question.question];
-  if (context && question.context) parts.push(question.context);
-  if (question.options?.length) {
-    parts.push(question.options.map((o, i) => `${replies ? `${letter(i)})` : "-"} ${o.label}${question.recommended?.includes(o.label) ? " (recommended)" : ""}${o.description ? `: ${o.description}` : ""}`).join("\n"));
+  const start = [`**An agent is waiting for you** (\`${basename(question.cwd)}\`${step})`];
+  if (question.detail) {
+    // A block left open would swallow the options.
+    const open = openFence(question.detail);
+    start.push(open ? `${question.detail}\n${open.mark}` : question.detail);
   }
-  if (!replies) parts.push("Answer in Herdr. Replies here aren't read.");
-  else if (question.options?.length) {
+  // Bold can't hold markup of its own, or more than one line.
+  const end = [/[*`\n]/.test(question.question) ? question.question : `**${question.question}**`];
+  if (context && question.context) end.push(question.context);
+  if (question.options?.length) {
+    end.push(question.options.map((o, i) => `${replies ? `**${letter(i)})**` : "-"} ${o.label}${!question.kind && question.recommended?.includes(o.label) ? " _(recommended)_" : ""}${o.description ? `: ${o.description}` : ""}`).join("\n"));
+  }
+  if (!replies) end.push("_Answer in Herdr. Replies here aren't read._");
+  else if (question.kind) {
+    end.push(`_Swipe this message and reply with a letter${here} Any other answer is a no, and tells the agent why. React with 👍 to ${question.kind === "plan" ? "approve, with edits still asking" : "allow it once"}._`);
+  } else if (question.options?.length) {
     const letters = question.multiple ? "one or more letters (like A, B)" : "a letter";
     const thumb = question.recommended?.length ? " React with 👍 to pick the recommended." : "";
-    parts.push(`Reply to this message with ${letters} or your own answer${here}${thumb}`);
+    end.push(`_Reply to this message with ${letters} or your own answer${here}${thumb}_`);
   }
-  else parts.push(`Reply to this message with your answer${here}`);
-  return parts.join("\n\n");
+  else end.push(`_Reply to this message with your answer${here}_`);
+
+  const whole = [...start, ...end].join("\n\n");
+  if (whole.length <= limit) return [whole];
+  // Leaves space for the numbers.
+  const parts = [start, end].flatMap((part) => split(part.join("\n\n"), limit - 20));
+  return parts.map((part, i) => `_(${i + 1}/${parts.length})_\n${part}`);
 }
 
 /** Milliseconds to wait before check number `attempt` (from 1): 5 s, doubling every 10 checks, up to 5 min. */
@@ -75,7 +92,7 @@ export const interval = (attempt) => Math.min(5000 * 2 ** Math.floor((attempt - 
 
 // "B", "b)", "letra B", "a opção B", "option B"
 const LETTER = /^(?:(?:(?:a|the) )?(?:letra|opção|opcao|letter|option) )?\(?([a-z])\)?$/i;
-const plain = (text) => text.normalize("NFC").trim().replace(/[\s.,;:!?…]+$/, "").toLowerCase();
+export const plain = (text) => text.normalize("NFC").trim().replace(/[\s.,;:!?…]+$/, "").toLowerCase();
 
 /** Whether this was the only question waiting when the reply was written. */
 export function alone(reply, { since, overlap }) {
@@ -101,18 +118,22 @@ function several(options, text) {
 
 /**
  * The answer a reply gives to a question, or null if it isn't one.
- * `sent` is the question's message: its `id`, when it was sent (`since`), and `overlap`, the time
+ * `sent` is the question's messages: their `ids`, when they were sent (`since`), and `overlap`, the time
  * in which other questions were waiting too, when a letter alone could mean any of them.
  */
 export function match(question, reply, sent) {
   const text = (reply.reaction ?? reply.text).trim();
   const options = question.options ?? [];
   const pick = (labels) => ({ status: "answered", ...(question.multiple ? { choices: labels } : { choice: labels[0] }) });
-  if (THUMB.test(text) && question.recommended?.length) return sent.id && reply.quoted === sent.id ? pick(question.recommended) : null;
+  const quotes = Boolean(reply.quoted) && sent.ids.includes(reply.quoted);
+  // Only on the last message: the earlier ones are just parts of what's being asked.
+  if (THUMB.test(text) && question.recommended?.length) return quotes && reply.quoted === sent.ids.at(-1) ? pick(question.recommended) : null;
   if (reply.reaction) return null;
+  // Approvals take a deliberate reply, never a stray letter.
+  if (question.kind && !quotes) return null;
   if (question.multiple) {
     const picked = several(options, text)?.map((o) => o.label);
-    if (reply.quoted) return reply.quoted === sent.id ? (picked ? pick(picked) : { status: "answered", text }) : null;
+    if (reply.quoted) return quotes ? (picked ? pick(picked) : { status: "answered", text }) : null;
     return picked && alone(reply, sent) ? pick(picked) : null;
   }
   const byLabel = options.find((o) => plain(o.label) === plain(text));
@@ -121,6 +142,6 @@ export function match(question, reply, sent) {
   const option = byLabel && byLetter && byLabel !== byLetter ? undefined : byLabel ?? byLetter;
   const answer = option ? { status: "answered", choice: option.label } : { status: "answered", text };
 
-  if (reply.quoted) return reply.quoted === sent.id ? answer : null;
+  if (reply.quoted) return quotes ? answer : null;
   return option && alone(reply, sent) ? answer : null;
 }

@@ -5,11 +5,15 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
+import { format as whatsapp } from "./whatsapp.mjs";
 
 const run = promisify(execFile);
 const MAX_AUDIO = 25 * 1024 * 1024;
 
 export const label = "WhatsApp";
+export const format = whatsapp;
+// WhatsApp takes more, but folds long messages.
+export const limit = 4000;
 
 export const options = {
   "wacli-to": { type: "string" },

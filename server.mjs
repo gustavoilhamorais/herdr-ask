@@ -8,14 +8,19 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { answerPermission, chosen, settled } from "./approval.mjs";
 import { answerForm } from "./form.mjs";
-import { alone, configure, interval, match, message } from "./notify.mjs";
+import { alone, configure, interval, match, messages } from "./notify.mjs";
 
 const ROOT = process.env.HERDR_ASK_DIR ?? join(homedir(), ".config/herdr-app/data/ask");
 const PENDING = join(ROOT, "pending");
 const ANSWERS = join(ROOT, "answers");
 const POLL_MS = 300;
 const mine = new Set();
+// Permission prompts and plans waiting for an answer.
+const approvals = new Set();
+// Whether the last answer came from outside Herdr: the next approval then goes there without waiting.
+let away = false;
 
 let config;
 try {
@@ -68,14 +73,18 @@ function publish(question) {
 
 // Never throws and never retries: a send that timed out may have been delivered.
 async function notify(question, notifier, remote) {
-  const { name, label, send, replies } = notifier;
+  const { name, label, send, replies, limit } = notifier;
   const since = Date.now();
   const channel = remote.channels[name] = { state: "sending", nudge: new AbortController() };
   let ok = true;
   try {
-    const id = await send(message(question, { context: config.context, replies: Boolean(replies), moved: question.moved === name }));
+    const ids = [];
+    for (const part of messages(question, { context: config.context, replies: Boolean(replies), moved: question.moved === name, limit })) {
+      if (!mine.has(question.id)) return;
+      ids.push(await send(part));
+    }
     channel.state = "sent";
-    if (replies && mine.has(question.id)) listen(question, notifier, { id, since }, remote);
+    if (replies && mine.has(question.id)) listen(question, notifier, { ids, since }, remote);
   } catch (e) {
     ok = false;
     channel.state = "failed";
@@ -111,7 +120,7 @@ async function listen(question, notifier, sent, remote) {
   const { signal } = remote.stop;
   const channel = remote.channels[name];
   const voice = { seen: new Set(), hinted: false };
-  let reacted = false;
+  let reacted = false, swiped = false;
   for (let attempt = 1; !signal.aborted; attempt++) {
     try {
       await sleep(interval(attempt), undefined, { signal: AbortSignal.any([signal, channel.nudge.signal]) }).catch(() => {});
@@ -122,17 +131,28 @@ async function listen(question, notifier, sent, remote) {
       }
       for (const reply of await replies(sent.since, signal)) {
         if (signal.aborted) return;
+        const before = remote.answer;
         if (reply.reaction) {
           remote.answer ??= match(question, reply, sent);
           // Other reactions could mean anything: ask instead of guessing.
-          if (!remote.answer && !reacted && sent.id && reply.quoted === sent.id) {
+          if (!remote.answer && !reacted && sent.ids.includes(reply.quoted)) {
             reacted = true;
-            tell(notifier, question.recommended?.length ? ONLY_THUMB : REACTION);
+            tell(notifier, question.kind ? APPROVE_THUMB : question.recommended?.length ? ONLY_THUMB : REACTION);
           }
         } else if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
-        else remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
+        else {
+          const heard = { ...sent, overlap: remote.overlap };
+          remote.answer ??= match(question, reply, heard);
+          // It would have answered a question, so say why it didn't answer this.
+          if (!remote.answer && question.kind && !swiped && match({ ...question, kind: undefined }, reply, heard)) {
+            swiped = true;
+            tell(notifier, SWIPE);
+          }
+        }
         if (remote.answer) {
           remote.answer.via = name;
+          // Voice notes were confirmed already. In a form, the next question shows that the last one was answered.
+          if (!before && !reply.audio && (question.kind || (reply.reaction && !question.step))) tell(notifier, confirmation(question, remote.answer));
           return;
         }
       }
@@ -142,9 +162,23 @@ async function listen(question, notifier, sent, remote) {
   }
 }
 
+// Says what was answered, and whether anything else still needs an answer: a chat can have several waiting.
+function confirmation(question, answer) {
+  const picked = question.kind ? chosen(question.options, answer)?.label : answer.choice ?? answer.choices?.join(", ");
+  const others = fs.readdirSync(PENDING).filter((name) => {
+    if (!name.endsWith(".json") || name === `${question.id}.json`) return false;
+    const other = readJson(join(PENDING, name));
+    return other?.notified_at && alive(other.pid);
+  }).length;
+  const waiting = others ? `\n\n**${others} more ${others === 1 ? "is" : "are"} still waiting for your answer.**` : "";
+  return `Got it: ${picked ? `**${picked}**` : `**No**, and the agent was told "${answer.text}"`}\n${question.question}${waiting}`;
+}
+
 const unusable = (question) => `I couldn't use your voice note. Reply in text${question.moved ? "" : " or answer in Herdr"}.`;
 const REACTION = "A reaction doesn't count as an answer. Reply to the question with text or a letter.";
 const ONLY_THUMB = "Only 👍 counts, for the recommended option. For anything else, reply to the question with text or a letter.";
+const APPROVE_THUMB = "Only 👍 on the last message counts, and it approves once. For anything else, swipe that message and reply.";
+const SWIPE = "To approve or deny, swipe the message and reply to it.";
 const HINT = "To answer with a voice note, swipe the question and reply to it.";
 
 const tell = ({ name, send }, text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
@@ -153,7 +187,7 @@ const tell = ({ name, send }, text) => send(text).catch((e) => console.error(`he
 async function hear(question, notifier, reply, sent, remote, voice) {
   if (voice.seen.has(reply.id)) return;
   voice.seen.add(reply.id);
-  if (!reply.quoted || reply.quoted !== sent.id) {
+  if (!reply.quoted || !sent.ids.includes(reply.quoted)) {
     if (reply.quoted || voice.hinted || !alone(reply, { ...sent, overlap: remote.overlap })) return;
     voice.hinted = true;
     tell(notifier, config.transcribe ? HINT : unusable(question));
@@ -199,7 +233,7 @@ async function ask(input, signal, previous) {
   publish(question);
   const remote = { stop: new AbortController(), answer: null, overlap: null, channels: {} };
   let ignored = false;
-  const after = previous?.via ? 0 : config.after;
+  const after = previous?.via || (question.kind && away) ? 0 : config.after;
   try {
     if (previous?.moved) move(question, previous.moved, remote);
     for (;;) {
@@ -209,7 +243,10 @@ async function ask(input, signal, previous) {
         // The card stays hidden while either file says so, so publish before removing this one.
         move(question, answer.to, remote);
         fs.rmSync(answerFile(id), { force: true });
-      } else if (answer) return answer;
+      } else if (answer) {
+        away = false;
+        return answer;
+      }
       if (config.notifiers.length && !ignored && !question.moved && Date.now() - question.created_at >= after) {
         ignored = true;
         question.notified_at ??= Date.now();
@@ -217,7 +254,10 @@ async function ask(input, signal, previous) {
         for (const notifier of config.notifiers) if (!remote.channels[notifier.name]) notify(question, notifier, remote);
       }
       if (question.notified_at) trackOverlap(question, remote);
-      if (remote.answer) return { ...remote.answer, moved: question.moved };
+      if (remote.answer) {
+        away = true;
+        return { ...remote.answer, moved: question.moved };
+      }
       await sleep(POLL_MS, undefined, { signal });
     }
   } finally {
@@ -228,7 +268,7 @@ async function ask(input, signal, previous) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.6.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.7.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:
@@ -263,6 +303,41 @@ server.registerTool("answer_form", {
 }, async ({ tool_input: form }, { signal }) => {
   const output = await answerForm(typeof form === "string" ? JSON.parse(form) : form, (question, previous) => ask(question, signal, previous));
   return { content: [{ type: "text", text: JSON.stringify(output) }] };
+});
+
+// For the hook only, like the one above.
+server.registerTool("answer_permission", {
+  title: "Answer a permission prompt",
+  description: "Called by a Claude Code hook, never directly. Asks for a permission or a plan's approval through herdr-ask.",
+  inputSchema: { tool_name: z.string(), tool_input: z.any(), permission_suggestions: z.any().optional(), agent_id: z.any().optional() },
+  _meta: { ui: { visibility: ["app"] } },
+}, async (request, { signal }) => {
+  const approval = { request, stop: new AbortController() };
+  approvals.add(approval);
+  let output = {};
+  try {
+    output = await answerPermission(request, (question) => ask(question, AbortSignal.any([signal, approval.stop.signal])));
+  } catch (e) {
+    // Decided in the terminal, so the person is back.
+    if (signal.aborted || approval.stop.signal.aborted) away = false;
+    if (!approval.stop.signal.aborted) throw e;
+  } finally {
+    approvals.delete(approval);
+  }
+  return { content: [{ type: "text", text: JSON.stringify(output) }] };
+});
+
+// Claude Code doesn't cancel the hook above when a prompt is approved in the terminal, so the card would stay.
+server.registerTool("close_permission", {
+  title: "Close a decided permission prompt",
+  description: "Called by Claude Code hooks, never directly. Withdraws what was already decided in the terminal.",
+  inputSchema: { tool_name: z.string().optional(), tool_input: z.any().optional(), agent_id: z.any().optional() },
+  _meta: { ui: { visibility: ["app"] } },
+}, async (event) => {
+  const done = [...approvals].filter(({ request }) => settled(request, event));
+  // One tool that ran settles one prompt; the end of a turn settles them all.
+  for (const { stop } of event.tool_name ? done.slice(0, 1) : done) stop.abort();
+  return { content: [{ type: "text", text: "{}" }] };
 });
 
 process.on("exit", () => { for (const id of [...mine]) forget(id); });

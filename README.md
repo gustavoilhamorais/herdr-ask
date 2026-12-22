@@ -86,14 +86,28 @@ A notifier tells you elsewhere that a question is waiting. It's off unless you a
 | `--notify <name>` | Turns a notifier on. Repeat it for more than one. |
 | `--notify-after <time>` | How long to wait first: `30s`, `10m`, `1h`. Default `10m`. |
 | `--notify-context` | Also sends the question's `context`. |
+| `--notify-replies` | Accepts answers from there too. See [Replies](#replies). |
 
 - **The question, its options and the project folder's name leave your machine.** `context` stays out by
   default because it may hold private details.
 - Each question is sent once, and not at all if you answer or dismiss it first. The card stays open and
   shows whether the message was sent. Failed sends aren't retried.
-- It's one-way: answer in Herdr. Replies to the message aren't read.
+- It's one-way unless you add `--notify-replies`.
 - Only your config sets the destination. The agent can't see or change it.
 - A mistake in these arguments stops the server at start, with the reason on stderr.
+
+### Replies
+
+With `--notify-replies`, you can answer from the notification or in Herdr. The first answer wins.
+
+- **Reply to the message itself** (on WhatsApp, swipe it) with an option's letter or your own answer.
+- **A letter or option name on its own** also works, as long as no other question was waiting at the time.
+- Anything else you write in that chat is ignored, and so are voice notes and reactions.
+
+It checks for replies every 5 seconds at first. After every 10 checks without an answer the wait
+doubles, up to 5 minutes, so a late reply can take that long to arrive.
+
+**Anyone who can write from that account can answer your agent.** Only turn this on for a chat you control.
 
 ### WhatsApp (`wacli`)
 
@@ -106,26 +120,32 @@ Sends through [wacli](https://github.com/openclaw/wacli), which must already be 
 
 WhatsApp may not alert you to messages sent from your own account, so send from a second one.
 
+For replies, keep `wacli sync --follow` running on the sending account. `--wacli-to` must then be one
+person's number or JID, not a group or a name. Only that chat is read, in wacli's read-only mode.
+
 ### Add a notifier
 
 Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exports:
 
 - `label`: the name shown on the card.
 - `options`: its arguments, in the format of Node's `util.parseArgs`, prefixed with its name.
-- `create(values)`: checks the arguments, throws if one is missing, and returns `async send(text)`,
-  which throws if the message wasn't sent.
+- `create(values)`: checks the arguments, throws if one is missing, and returns:
+  - `async send(text)`: returns the message's id, or throws if it wasn't sent.
+  - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
+    `{ text, quoted, at }`. `quoted` is the id of the message it replies to, or null, and `at` is in
+    milliseconds.
 
 Read tokens and passwords from environment variables, not arguments: other programs can see arguments.
 
 ## Roadmap
 
 - [x] WhatsApp, through wacli
+- [x] Answering from WhatsApp
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord
 - [ ] Email (SMTP)
 - [ ] Buzz
-- [ ] Answering from the notification
 - [ ] Richer cards with [json-render](https://github.com/vercel-labs/json-render)
 
 ## Good to know

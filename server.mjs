@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { configure, message } from "./notify.mjs";
+import { configure, interval, match, message } from "./notify.mjs";
 
 const ROOT = process.env.HERDR_ASK_DIR ?? join(homedir(), ".config/herdr-app/data/ask");
 const PENDING = join(ROOT, "pending");
@@ -66,10 +66,13 @@ function publish(question) {
 }
 
 // Never throws and never retries: a send that timed out may have been delivered.
-async function notify(question, { name, label, send }) {
+async function notify(question, notifier, remote) {
+  const { name, label, send, replies } = notifier;
+  const since = Date.now();
   let ok = true;
   try {
-    await send(message(question, config));
+    const id = await send(message(question, { context: config.context, replies: Boolean(replies) }));
+    if (replies && mine.has(question.id)) listen(question, notifier, { id, since }, remote);
   } catch (e) {
     ok = false;
     console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`);
@@ -78,6 +81,32 @@ async function notify(question, { name, label, send }) {
   if (!mine.has(question.id)) return;
   question.notices.push({ label, ok, at: Date.now() });
   try { publish(question); } catch (e) { console.error(`herdr-ask: ${e.message}`); }
+}
+
+// Looks for a reply until the question closes. Finding none and failing to look both slow it down.
+async function listen(question, { name, replies }, sent, remote) {
+  const { signal } = remote.stop;
+  for (let attempt = 1; !signal.aborted; attempt++) {
+    try {
+      await sleep(interval(attempt), undefined, { signal });
+      for (const reply of await replies(sent.since, signal)) {
+        remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
+      }
+      if (remote.answer) return;
+    } catch (e) {
+      if (!signal.aborted) console.error(`herdr-ask: reading ${name} replies failed: ${e.code ?? e.name}`);
+    }
+  }
+}
+
+// Remembers when other questions, from any chat, were also waiting outside Herdr.
+function trackOverlap(question, remote) {
+  for (const name of fs.readdirSync(PENDING)) {
+    if (!name.endsWith(".json") || name === `${question.id}.json`) continue;
+    const other = readJson(join(PENDING, name));
+    if (!other?.notified_at || !alive(other.pid)) continue;
+    remote.overlap = { from: Math.min(remote.overlap?.from ?? Infinity, other.notified_at), to: Date.now() };
+  }
 }
 
 async function ask(input, signal) {
@@ -92,26 +121,30 @@ async function ask(input, signal) {
   };
   mine.add(id);
   publish(question);
-  let notified = false;
+  const remote = { stop: new AbortController(), answer: null, overlap: null };
   try {
     for (;;) {
       signal?.throwIfAborted();
       const answer = readJson(answerFile(id));
       if (answer) return answer;
-      if (!notified && Date.now() - question.created_at >= config.after) {
-        notified = true;
-        for (const notifier of config.notifiers) notify(question, notifier);
+      if (config.notifiers.length && !question.notified_at && Date.now() - question.created_at >= config.after) {
+        question.notified_at = Date.now();
+        publish(question);
+        for (const notifier of config.notifiers) notify(question, notifier, remote);
       }
+      if (question.notified_at) trackOverlap(question, remote);
+      if (remote.answer) return remote.answer;
       await sleep(POLL_MS, undefined, { signal });
     }
   } finally {
+    remote.stop.abort();
     forget(id);
   }
 }
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.2.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.3.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:

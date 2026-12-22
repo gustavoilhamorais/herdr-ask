@@ -54,13 +54,18 @@ const letter = (index) => String.fromCharCode(65 + index);
 
 export function message(question, { context, replies, moved }) {
   const here = moved ? "." : ", or answer in Herdr.";
-  const parts = [`An agent is waiting for you (${basename(question.cwd)})`, question.question];
+  const step = question.step ? `, question ${question.step.number} of ${question.step.of}` : "";
+  const parts = [`An agent is waiting for you (${basename(question.cwd)}${step})`, question.question];
   if (context && question.context) parts.push(question.context);
   if (question.options?.length) {
-    parts.push(question.options.map((o, i) => `${replies ? `${letter(i)})` : "-"} ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n"));
+    parts.push(question.options.map((o, i) => `${replies ? `${letter(i)})` : "-"} ${o.label}${question.recommended?.includes(o.label) ? " (recommended)" : ""}${o.description ? `: ${o.description}` : ""}`).join("\n"));
   }
   if (!replies) parts.push("Answer in Herdr. Replies here aren't read.");
-  else if (question.options?.length) parts.push(`Reply to this message with a letter or your own answer${here}`);
+  else if (question.options?.length) {
+    const letters = question.multiple ? "one or more letters (like A, B)" : "a letter";
+    const thumb = question.recommended?.length ? " React with 👍 to pick the recommended." : "";
+    parts.push(`Reply to this message with ${letters} or your own answer${here}${thumb}`);
+  }
   else parts.push(`Reply to this message with your answer${here}`);
   return parts.join("\n\n");
 }
@@ -79,14 +84,37 @@ export function alone(reply, { since, overlap }) {
   return end >= since && !(overlap && end >= overlap.from && reply.at <= overlap.to);
 }
 
+// 👍 in any skin tone
+const THUMB = /^👍[\u{1F3FB}-\u{1F3FF}]?\uFE0F?$/u;
+
+// Every option named in "A, C", "a e c" or "Lint, Tests", or null if anything else is in there.
+function several(options, text) {
+  const byLabel = (part) => options.find((o) => plain(o.label) === plain(part));
+  const byLetter = (part) => options[LETTER.exec(plain(part))?.[1].toUpperCase().charCodeAt(0) - 65];
+  const read = (parts, find) => {
+    const found = parts.filter((p) => plain(p)).map((p) => find(p) ?? (/^(e|and)$/i.test(plain(p)) ? "and" : null));
+    const picked = options.filter((o) => found.includes(o));
+    return picked.length && !found.includes(null) ? picked : null;
+  };
+  return read([text], byLabel) ?? read(text.split(/[,;\n]+/), byLabel) ?? read(text.split(/[\s,;+&]+/), byLetter) ?? read([text], byLetter);
+}
+
 /**
  * The answer a reply gives to a question, or null if it isn't one.
  * `sent` is the question's message: its `id`, when it was sent (`since`), and `overlap`, the time
  * in which other questions were waiting too, when a letter alone could mean any of them.
  */
 export function match(question, reply, sent) {
-  const text = reply.text.trim();
+  const text = (reply.reaction ?? reply.text).trim();
   const options = question.options ?? [];
+  const pick = (labels) => ({ status: "answered", ...(question.multiple ? { choices: labels } : { choice: labels[0] }) });
+  if (THUMB.test(text) && question.recommended?.length) return sent.id && reply.quoted === sent.id ? pick(question.recommended) : null;
+  if (reply.reaction) return null;
+  if (question.multiple) {
+    const picked = several(options, text)?.map((o) => o.label);
+    if (reply.quoted) return reply.quoted === sent.id ? (picked ? pick(picked) : { status: "answered", text }) : null;
+    return picked && alone(reply, sent) ? pick(picked) : null;
+  }
   const byLabel = options.find((o) => plain(o.label) === plain(text));
   const byLetter = options[LETTER.exec(plain(text))?.[1].toUpperCase().charCodeAt(0) - 65];
   // An option called "B" that is listed as A: don't guess.

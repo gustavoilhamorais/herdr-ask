@@ -17,6 +17,7 @@ const SAMPLE = {
   id: "sample", question: "Merge the PR?", context: "All seven gates passed.", terminal: "t0", cwd: "/tmp/sample",
   options: [{ label: "Merge", description: "Starts the deploy" }, { label: "Wait" }], created_at: 0,
   notices: [{ label: "WhatsApp", ok: true, at: 0 }, { label: "Slack", ok: false, at: 0 }],
+  recommended: ["Merge"],
   places: [{ name: "wacli", label: "WhatsApp", ready: true }, { name: "slack", label: "Slack", ready: false }],
 };
 
@@ -43,6 +44,7 @@ export default class Ask extends View {
     this.heard = new Set();
     this.error = null;
     this.typed = "";
+    this.picked = new Set();
     this.place = null;
     this.choosing = checking();
     this.input = InputState.new({ placeholder: "Or type your own answer" });
@@ -88,6 +90,7 @@ export default class Ask extends View {
       this.error = null;
       this.place = null;
       this.choosing = false;
+      this.picked = new Set();
     }
     this.queue = queue;
     const overlay = props()?.overlay;
@@ -118,8 +121,10 @@ export default class Ask extends View {
   }
 
   send(cx) {
-    const text = this.input.value().trim();
-    if (text && this.queue[0]) this.answer(this.queue[0], { status: "answered", text }, cx);
+    const q = this.queue[0];
+    const text = this.input.value().trim() || undefined;
+    const choices = (q?.options ?? []).map((o) => o.label).filter((label) => this.picked.has(label));
+    if (q && (text || choices.length)) this.answer(q, { status: "answered", text, choices: choices.length ? choices : undefined }, cx);
   }
 
   render() {
@@ -141,22 +146,29 @@ export default class Ask extends View {
     const from = agent?.space_name ?? (q.cwd ?? "").split("/").pop() ?? "";
     const link = (id, label, action) => div().id(id).flex_none().px(6).py(3).rounded(5).text_size(11.5).text_color(t.muted)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", hold).on_click(action).child(label);
-    const ready = Boolean(this.typed.trim());
+    const ready = Boolean(this.typed.trim()) || this.picked.size > 0;
     const place = (q.places ?? []).find((p) => p.ready && p.name === this.place);
 
     return v_flex().id("ask").w(overlay ? 420 : width - 26).p(10).gap(8).text_color(t.foreground)
       .child(h_flex().gap(6).items_center()
         .child(div().size(7).rounded_full().flex_none().bg(t.blocked))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(from))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(q.step ? `${from} \u00b7 question ${q.step.number} of ${q.step.of}` : from))
         .when(this.queue.length > 1, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`1 of ${this.queue.length}`))))
       .child(v_flex().id(`ask-body-${q.id}`).max_h(300).overflow_y_scrollbar().gap(6)
         .child(div().text_size(13).font_semibold().child(q.question))
         .when(Boolean(q.context), (el) => el.child(div().text_size(12).text_color(t.muted).child(q.context)))
         .children((q.options ?? []).map((o, i) => v_flex().id(`ask-${q.id}-${i}`).flex_none().px(9).py(6).gap(1).rounded(8)
-          .border_1().border_color(t.border).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover).border_color(t.accent))
-          .on_mouse_down("left", hold).on_click((_e, cx) => this.answer(q, { status: "answered", choice: o.label }, cx))
-          .child(div().text_size(12.5).font_medium().child(o.label))
+          .border_1().border_color(this.picked.has(o.label) ? t.accent : t.border).bg(this.picked.has(o.label) ? t.hover : t.raised).cursor_pointer().hover((s) => s.bg(t.hover).border_color(t.accent))
+          .on_mouse_down("left", hold).on_click((_e, cx) => {
+            if (!q.multiple) return this.answer(q, { status: "answered", choice: o.label }, cx);
+            if (!this.picked.delete(o.label)) this.picked.add(o.label);
+            cx.notify();
+          })
+          .child(h_flex().gap(6).items_start().justify_between()
+            .child(div().flex_1().min_w(0).text_size(12.5).font_medium().child(`${this.picked.has(o.label) ? "\u2713 " : ""}${o.label}`))
+            .when(Boolean(q.recommended?.includes(o.label)), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).child("Recommended"))))
           .when(Boolean(o.description), (el) => el.child(div().text_size(11).text_color(t.muted).child(o.description))))))
+      .when(Boolean(q.multiple), (el) => el.child(div().text_size(11).text_color(t.muted).child("Pick one or more, then Send")))
       .child(h_flex().gap(6).items_center()
         // Stopping the press also stops the focus, so this focuses the input itself.
         .child(div().id("ask-input").flex_1().min_w(0).h(30).px(8).flex().items_center().rounded(8).border_1()

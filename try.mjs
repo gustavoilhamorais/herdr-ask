@@ -8,9 +8,9 @@ await client.connect(new StdioClientTransport({
 }));
 const all = [
   { question: "Test 1 of 3: pick any option", context: "Checks that a click comes back to the agent.",
-    options: [{ label: "Merge now", description: "Would start the deploy" }, { label: "Wait until tomorrow" }] },
+    options: [{ label: "Merge now", description: "Would start the deploy" }, { label: "Wait until tomorrow" }], recommended: "Merge now" },
   { question: "Test 2 of 3: type your own answer", context: "Ignore the options, type something and press Enter.",
-    options: [{ label: "Option A" }, { label: "Option B" }] },
+    options: [{ label: "Option A" }, { label: "Option B" }], recommended: "Option A" },
   { question: "Test 3 of 3: press Dismiss" },
 ];
 // `node try.mjs 2` sends only the second one; anything after the number goes to the server.

@@ -5,7 +5,8 @@ sidebar. Pick an option or type your own answer, and it goes back to the agent.
 
 It has two parts:
 
-- **An MCP server** (`server.mjs`) with one tool, `ask_human`.
+- **An MCP server** (`server.mjs`) with one tool for agents, `ask_human`. It can also answer
+  [Claude Code's own question form](#replace-claude-codes-question-form).
 - **A Herdr mod** (`mod/ask`) that draws the card.
 
 They talk through files in `~/.config/herdr-app/data/ask`, on your machine only. If you turn on a
@@ -54,6 +55,41 @@ To skip the permission prompt, add this to the project's `.claude/settings.local
 { "permissions": { "allow": ["mcp__herdr-ask__ask_human"] } }
 ```
 
+### Replace Claude Code's question form
+
+Claude Code has a question form of its own, `AskUserQuestion`. This hook sends those questions to the card
+instead, and to your [notifier](#notifiers) if you have one. Add it to the same `settings.local.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "herdr-ask",
+            "tool": "answer_form",
+            "input": { "tool_input": "${tool_input}" },
+            "timeout": 86400,
+            "statusMessage": "Waiting for your answer in Herdr"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- A form with several questions shows them one at a time.
+- Each question needs an option marked "(Recommended)". If one is missing, Claude is told to add it and ask again.
+- Dismissing a question ends the form, and Claude is told not to ask it again.
+- The normal form still appears if the server isn't connected, or if the options have previews.
+- Permission prompts and plan approvals aren't covered.
+
+Tested with Claude Code 2.1.354.
+
 ## The tool
 
 ```js
@@ -61,6 +97,7 @@ ask_human({
   question: "Merge the PR?",
   context: "All checks passed.",                       // optional
   options: [{ label: "Merge", description: "Starts the deploy" }, { label: "Wait" }], // optional, up to 6
+  recommended: "Merge",                                // required with options, one of their labels
 })
 ```
 
@@ -104,11 +141,14 @@ A notifier tells you elsewhere that a question is waiting. It's off unless you a
 With `--notify-replies`, you can answer from the notification or in Herdr. The first answer wins.
 
 - **Reply to the message itself** (on WhatsApp, swipe it) with an option's letter or your own answer.
+- **React to it with 👍** to pick the recommended option.
 - **A letter or option name on its own** also works, as long as no other question was waiting at the time.
 - Anything else you write in that chat is ignored. For audio, see [Voice notes](#voice-notes).
 
-A reaction such as 👍 isn't an answer, as it could mean any option. React to the question and you get one
-message saying so.
+Some questions from [Claude Code's form](#replace-claude-codes-question-form) accept more than one option.
+Reply to those with several letters, like `A, B`.
+
+Other reactions aren't answers, and neither is 👍 when nothing is recommended. You get one message saying so.
 
 It checks for replies every 5 seconds at first. After every 10 checks without an answer the wait
 doubles, up to 5 minutes, so a late reply can take that long to arrive.
@@ -183,7 +223,7 @@ Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`, removi
   - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
     `{ id, text, quoted, at }`. `quoted` is the id of the message it replies to, or null, and `at` is in
     milliseconds. A voice note has `audio` (anything truthy) instead of `text`, and a
-    reaction has `reaction: true`.
+    reaction has `reaction`, the emoji.
   - `async audio(reply)`, optional: downloads that voice note and returns `{ bytes, type }`, where `type` is
     its MIME type.
 
@@ -195,6 +235,8 @@ Read tokens and passwords from environment variables, not arguments: other progr
 - [x] Answering from WhatsApp
 - [x] Voice notes
 - [x] Choosing on the card where to reply from
+- [x] Picking the recommended option with 👍
+- [x] Replacing Claude Code's question form
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord

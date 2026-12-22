@@ -30,7 +30,8 @@ async function setup(t, before, args = [], dir = fs.mkdtempSync(join(tmpdir(), "
   return {
     dir, client, transport, list,
     errors: () => errors,
-    ask: (args, opts) => client.callTool({ name: "ask_human", arguments: args }, undefined, opts),
+    ask: (args, opts) => client.callTool({ name: "ask_human", arguments: args.options ? { recommended: args.options[0].label, ...args } : args }, undefined, opts),
+    form: (tool_input, opts) => client.callTool({ name: "answer_form", arguments: { tool_input } }, undefined, opts),
     questions: () => list("pending").map((n) => JSON.parse(fs.readFileSync(join(dir, "pending", n), "utf8"))),
     answer: (id, a) => fs.writeFileSync(join(dir, "answers", `${id}.json`), JSON.stringify(a)),
   };
@@ -129,7 +130,7 @@ test("an ignored question is sent once and can still be answered", async (t) => 
   const args = w.calls()[0];
   assert.deepEqual(args.slice(0, -1), ["--json", "send", "text", "--to", "15550100", "--no-preview"]);
   assert.ok(args.at(-1).startsWith("--message=") && args.at(-1).includes(TRICKY));
-  assert.ok(args.at(-1).includes("- Yes: do it"));
+  assert.ok(args.at(-1).includes("- Yes (recommended): do it"));
   assert.ok(!args.at(-1).includes("secret"));
   s.answer(s.questions()[0].id, { status: "answered", choice: "Yes" });
   assert.equal(parse(await call).choice, "Yes");
@@ -510,17 +511,103 @@ describe("reply from somewhere else", { concurrency: true }, () => {
   });
 });
 
-test("a reaction isn't an answer: says so once", async (t) => {
+const react = (id, to, emoji = "👍") => ({ MsgID: id, Text: "", ReactionToID: to, ReactionEmoji: emoji });
+
+test("a thumbs up picks the recommended option; other reactions get one hint", async (t) => {
   const w = fakeChat(t);
   const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
-  const call = s.ask({ question: "A", options: OPTIONS });
+  const call = s.ask({ question: "A", options: OPTIONS, recommended: "No" });
   await until(() => s.questions()[0]?.notices.length === 1);
-  const react = (id, to, emoji = "👍") => ({ MsgID: id, Text: "", ReactionToID: to, ReactionEmoji: emoji });
-  w.inbox([react("R0", "OTHER"), react("R1", "M1", ""), react("R2", "M1"), react("R3", "M1", "❤️")]);
+  assert.match(w.texts()[0], /B\) No \(recommended\)[^]*React with 👍/);
+  w.inbox([react("R0", "OTHER"), react("R1", "M1", ""), react("R2", "M1", "❤️"), react("R3", "M1", "😂")]);
   await until(() => w.reads().length === 2, 20_000);
   await sleep(500);
   assert.equal(w.texts().length, 2);
-  assert.match(w.texts()[1], /reaction doesn't count/);
-  w.inbox([react("R2", "M1"), { Text: "a" }]);
-  assert.deepEqual(parse(await call), { status: "answered", choice: "Yes" });
+  assert.match(w.texts()[1], /Only 👍 counts/);
+  w.inbox([react("R3", "M1", "👍🏽")]);
+  assert.deepEqual(parse(await call), { status: "answered", choice: "No" });
+});
+
+test("a recommendation is required with options, and must be one of them", async (t) => {
+  const s = await setup(t);
+  for (const recommended of [undefined, "Maybe"]) {
+    const r = await s.ask({ question: "A", options: OPTIONS, recommended });
+    assert.ok(r.isError);
+    assert.match(r.content[0].text, /recommend/);
+  }
+  assert.deepEqual(s.list("pending"), []);
+});
+
+test("picking several from a message", () => {
+  const q = { cwd: "/x", question: "Q", multiple: true, recommended: ["Lint", "Docs"], options: [{ label: "Lint" }, { label: "Unit tests" }, { label: "Docs" }] };
+  const sent = { id: "M1", since: 0 };
+  const said = (text, quoted = null) => match(q, { text, quoted, at: 1000 }, sent);
+  const choices = (...labels) => ({ status: "answered", choices: labels });
+  for (const text of ["a, c", "A C", "a e c", "A and C.", "ac".split("").join("\n"), "Docs, lint"]) assert.deepEqual(said(text), choices("Lint", "Docs"), text);
+  assert.deepEqual(said("unit tests"), choices("Unit tests"));
+  assert.deepEqual(said("letra b"), choices("Unit tests"));
+  assert.equal(said("a, z"), null);
+  assert.deepEqual(said("a, but later", "M1"), { status: "answered", text: "a, but later" });
+  assert.deepEqual(match(q, { reaction: "👍", quoted: "M1", at: 1000 }, sent), choices("Lint", "Docs"));
+  assert.equal(match(q, { reaction: "👍", quoted: "M2", at: 1000 }, sent), null);
+  assert.match(message(q, { replies: true }), /one or more letters/);
+});
+
+describe("Claude Code's question form", { concurrency: true }, () => {
+  const Q = (question, more) => ({ question, header: "H", multiSelect: false, options: [{ label: "Keep (Recommended)", description: "d" }, { label: "Drop", description: "e" }], ...more });
+  const out = (r) => parse(r).hookSpecificOutput;
+
+  test("Claude can't see the tool", async (t) => {
+    const s = await setup(t);
+    const { tools } = await s.client.listTools();
+    assert.deepEqual(tools.find((x) => x.name === "answer_form")._meta, { ui: { visibility: ["app"] } });
+  });
+
+  test("asks one question at a time and fills in the form", async (t) => {
+    const s = await setup(t);
+    const input = { questions: [Q("One?"), Q("Many?", { multiSelect: true }), Q("Own?")], metadata: { source: "x" } };
+    const call = s.form(JSON.stringify(input));
+    for (const [n, answer] of [{ choice: "Keep" }, { choices: ["Keep", "Drop"], text: "and tell me" }, { text: "neither" }].entries()) {
+      await until(() => s.questions()[0]?.step.number === n + 1);
+      const [q, ...rest] = s.questions();
+      assert.equal(rest.length, 0);
+      assert.deepEqual([q.options[0].label, q.recommended, q.multiple], ["Keep", ["Keep"], n === 1]);
+      s.answer(q.id, { status: "answered", ...answer });
+    }
+    assert.deepEqual(out(await call), { hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { ...input, answers: {
+      "One?": "Keep (Recommended)", "Many?": "Keep (Recommended), Drop, and tell me", "Own?": "neither" } } });
+  });
+
+  test("dismissing, a missing recommendation, previews and nonsense", async (t) => {
+    const s = await setup(t);
+    const call = s.form({ questions: [Q("One?"), Q("Two?")] });
+    await until(() => s.questions().length === 1);
+    s.answer(s.questions()[0].id, { status: "answered", choice: "Drop" });
+    await until(() => s.questions()[0]?.step.number === 2);
+    s.answer(s.questions()[0].id, { status: "dismissed" });
+    const dismissed = out(await call);
+    assert.equal(dismissed.permissionDecision, "deny");
+    assert.match(dismissed.permissionDecisionReason, /dismissed "Two\?".*"One\?":"Drop"/);
+    const unmarked = out(await s.form({ questions: [Q("One?", { options: OPTIONS })] }));
+    assert.equal(unmarked.permissionDecision, "deny");
+    assert.match(unmarked.permissionDecisionReason, /\(Recommended\)/);
+    assert.deepEqual(parse(await s.form({ questions: [Q("One?", { options: [{ label: "A (Recommended)", preview: "x" }] })] })), {});
+    assert.ok((await s.form("not json")).isError);
+    assert.deepEqual(s.list("pending"), []);
+  });
+
+  test("answered from elsewhere: the next question goes there at once", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-after", "1h", "--notify-replies"]);
+    const call = s.form({ questions: [Q("One?"), Q("Two?")] });
+    await until(() => s.questions().length === 1);
+    s.answer(s.questions()[0].id, { status: "moved", to: "wacli" });
+    await until(() => w.sends().length === 1);
+    w.inbox([react("R1", "M1")]);
+    await until(() => w.sends().length === 2, 20_000);
+    assert.match(w.texts()[1], /question 2 of 2[^]*Two\?/);
+    assert.equal(s.questions()[0].moved, "wacli");
+    w.inbox([react("R1", "M1"), react("R2", "M2")]);
+    assert.deepEqual(out(await call).updatedInput.answers, { "One?": "Keep (Recommended)", "Two?": "Keep (Recommended)" });
+  });
 });

@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { answerForm } from "./form.mjs";
 import { alone, configure, interval, match, message } from "./notify.mjs";
 
 const ROOT = process.env.HERDR_ASK_DIR ?? join(homedir(), ".config/herdr-app/data/ask");
@@ -122,13 +123,18 @@ async function listen(question, notifier, sent, remote) {
       for (const reply of await replies(sent.since, signal)) {
         if (signal.aborted) return;
         if (reply.reaction) {
-          // A thumbs up could mean any option, or just "seen": ask instead of guessing.
-          if (reacted || !sent.id || reply.quoted !== sent.id) continue;
-          reacted = true;
-          tell(notifier, REACTION);
+          remote.answer ??= match(question, reply, sent);
+          // Other reactions could mean anything: ask instead of guessing.
+          if (!remote.answer && !reacted && sent.id && reply.quoted === sent.id) {
+            reacted = true;
+            tell(notifier, question.recommended?.length ? ONLY_THUMB : REACTION);
+          }
         } else if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
         else remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
-        if (remote.answer) return;
+        if (remote.answer) {
+          remote.answer.via = name;
+          return;
+        }
       }
     } catch (e) {
       if (!signal.aborted) console.error(`herdr-ask: reading ${name} replies failed: ${e.code ?? e.name}`);
@@ -138,6 +144,7 @@ async function listen(question, notifier, sent, remote) {
 
 const unusable = (question) => `I couldn't use your voice note. Reply in text${question.moved ? "" : " or answer in Herdr"}.`;
 const REACTION = "A reaction doesn't count as an answer. Reply to the question with text or a letter.";
+const ONLY_THUMB = "Only 👍 counts, for the recommended option. For anything else, reply to the question with text or a letter.";
 const HINT = "To answer with a voice note, swipe the question and reply to it.";
 
 const tell = ({ name, send }, text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
@@ -175,7 +182,8 @@ function trackOverlap(question, remote) {
   }
 }
 
-async function ask(input, signal) {
+// `previous` is the answer to the question before it in the same form: if it came from elsewhere, so should this one.
+async function ask(input, signal, previous) {
   const id = randomUUID();
   const question = {
     id, ...input,
@@ -191,7 +199,9 @@ async function ask(input, signal) {
   publish(question);
   const remote = { stop: new AbortController(), answer: null, overlap: null, channels: {} };
   let ignored = false;
+  const after = previous?.via ? 0 : config.after;
   try {
+    if (previous?.moved) move(question, previous.moved, remote);
     for (;;) {
       signal?.throwIfAborted();
       const answer = readJson(answerFile(id));
@@ -200,14 +210,14 @@ async function ask(input, signal) {
         move(question, answer.to, remote);
         fs.rmSync(answerFile(id), { force: true });
       } else if (answer) return answer;
-      if (config.notifiers.length && !ignored && !question.moved && Date.now() - question.created_at >= config.after) {
+      if (config.notifiers.length && !ignored && !question.moved && Date.now() - question.created_at >= after) {
         ignored = true;
         question.notified_at ??= Date.now();
         publish(question);
         for (const notifier of config.notifiers) if (!remote.channels[notifier.name]) notify(question, notifier, remote);
       }
       if (question.notified_at) trackOverlap(question, remote);
-      if (remote.answer) return remote.answer;
+      if (remote.answer) return { ...remote.answer, moved: question.moved };
       await sleep(POLL_MS, undefined, { signal });
     }
   } finally {
@@ -218,13 +228,13 @@ async function ask(input, signal) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.5.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.6.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:
     "Ask the person a question through a card in their Herdr sidebar and wait for the answer. " +
     "Use it when a decision is theirs to make. They can pick an option or type their own answer, " +
-    "so don't add an \"Other\" option. The card is small and is read away from this chat: make the " +
+    "so don't add an \"Other\" option. With options, always say which one you recommend: a thumbs up picks it. The card is small and is read away from this chat: make the " +
     "question stand on its own, and put needed background in context. It may take a long time to be answered. " +
     "voice: true means the answer was spoken and transcribed, so it may contain mistakes: ask again if it's unclear.",
   inputSchema: {
@@ -234,10 +244,25 @@ server.registerTool("ask_human", {
       label: z.string().trim().min(1).max(120),
       description: z.string().trim().max(300).optional().describe("What picking this means"),
     })).max(6).optional().describe("Suggested answers, the recommended one first"),
+    recommended: z.string().trim().optional().describe("Required with options: the exact label of the one you recommend"),
   },
-}, async (input, { signal }) => {
-  const { status, choice, text, voice } = await ask(input, signal);
+}, async ({ recommended, ...input }, { signal }) => {
+  if (input.options?.length && !input.options.some((o) => o.label === recommended)) {
+    throw new Error("The person wasn't asked yet. Set `recommended` to the exact label of the option you recommend.");
+  }
+  const { status, choice, text, voice } = await ask({ ...input, recommended: input.options?.length ? [recommended] : undefined }, signal);
   return { content: [{ type: "text", text: JSON.stringify({ status, choice, text, voice }) }] };
+});
+
+// For the hook only: without "model" in its visibility, Claude Code doesn't offer it to Claude.
+server.registerTool("answer_form", {
+  title: "Answer a question form",
+  description: "Called by a Claude Code hook, never directly. Asks an AskUserQuestion form's questions through herdr-ask.",
+  inputSchema: { tool_input: z.union([z.string(), z.looseObject({})]) },
+  _meta: { ui: { visibility: ["app"] } },
+}, async ({ tool_input: form }, { signal }) => {
+  const output = await answerForm(typeof form === "string" ? JSON.parse(form) : form, (question, previous) => ask(question, signal, previous));
+  return { content: [{ type: "text", text: JSON.stringify(output) }] };
 });
 
 process.on("exit", () => { for (const id of [...mine]) forget(id); });

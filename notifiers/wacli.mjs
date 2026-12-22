@@ -50,8 +50,8 @@ export function create(values) {
       const after = new Date(since - 1000).toISOString().replace(/\.\d+Z$/, "Z");
       const data = await wacli(["--read-only", "messages", "list", "--chat", chat, "--from-them", "--after", after, "--limit", "50"], signal);
       return (data?.messages ?? [])
-        .filter((m) => !m.FromMe && !m.ReactionToID && !m.Revoked && (m.MediaType === "audio" || (!m.MediaType && m.Text?.trim())))
-        .map((m) => ({
+        .filter((m) => !m.FromMe && !m.Revoked && (m.ReactionToID ? m.ReactionEmoji : m.MediaType === "audio" || (!m.MediaType && m.Text?.trim())))
+        .map((m) => m.ReactionToID ? { id: m.MsgID, reaction: true, quoted: m.ReactionToID, at: Date.parse(m.Timestamp) } : ({
           id: m.MsgID, quoted: m.quoted_msg_id || null, at: Date.parse(m.Timestamp),
           ...(m.MediaType ? { audio: { chat: m.ChatJID, type: m.MimeType || "audio/ogg" } } : { text: m.Text.trim() }),
         }))

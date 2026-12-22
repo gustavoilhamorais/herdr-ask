@@ -105,12 +105,24 @@ With `--notify-replies`, you can answer from the notification or in Herdr. The f
 
 - **Reply to the message itself** (on WhatsApp, swipe it) with an option's letter or your own answer.
 - **A letter or option name on its own** also works, as long as no other question was waiting at the time.
-- Anything else you write in that chat is ignored, and so are reactions. For audio, see [Voice notes](#voice-notes).
+- Anything else you write in that chat is ignored. For audio, see [Voice notes](#voice-notes).
+
+A reaction such as 👍 isn't an answer, as it could mean any option. React to the question and you get one
+message saying so.
 
 It checks for replies every 5 seconds at first. After every 10 checks without an answer the wait
 doubles, up to 5 minutes, so a late reply can take that long to arrive.
 
 **Anyone who can write from that account can answer your agent.** Only turn this on for a chat you control.
+
+### Reply from somewhere else
+
+Leaving your desk? Pick a place under **Reply from…** on the card and press **Submit**. The card closes and
+the question goes there right away, without waiting for `--notify-after`. If it was already sent there, it
+isn't sent again.
+
+- Places that aren't set up are listed but can't be picked. WhatsApp needs `--notify-replies`.
+- After that, you answer from there only. If it can't be sent, the card comes back.
 
 ### Voice notes
 
@@ -162,7 +174,7 @@ as with `docker exec`, that file is inside the container, which then needs `cat`
 
 ### Add a notifier
 
-Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exports:
+Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`, removing it from `PLANNED`. It exports:
 
 - `label`: the name shown on the card.
 - `options`: its arguments, in the format of Node's `util.parseArgs`, prefixed with its name.
@@ -170,7 +182,8 @@ Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exp
   - `async send(text)`: returns the message's id, or throws if it wasn't sent.
   - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
     `{ id, text, quoted, at }`. `quoted` is the id of the message it replies to, or null, and `at` is in
-    milliseconds. A voice note has `audio` (anything truthy) instead of `text`.
+    milliseconds. A voice note has `audio` (anything truthy) instead of `text`, and a
+    reaction has `reaction: true`.
   - `async audio(reply)`, optional: downloads that voice note and returns `{ bytes, type }`, where `type` is
     its MIME type.
 
@@ -181,6 +194,7 @@ Read tokens and passwords from environment variables, not arguments: other progr
 - [x] WhatsApp, through wacli
 - [x] Answering from WhatsApp
 - [x] Voice notes
+- [x] Choosing on the card where to reply from
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord

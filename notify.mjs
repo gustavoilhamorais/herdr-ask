@@ -6,6 +6,8 @@ import * as wacli from "./notifiers/wacli.mjs";
 import * as transcription from "./transcribe.mjs";
 
 const NOTIFIERS = { wacli };
+// Shown on the card as not set up. Move one to NOTIFIERS when it exists.
+const PLANNED = ["Telegram", "Slack", "Discord", "Email", "Buzz"];
 const UNITS = { s: 1000, m: 60_000, h: 3_600_000 };
 
 function parseDelay(text) {
@@ -40,20 +42,26 @@ export function configure(argv) {
     context: values["notify-context"],
     transcribe: transcription.create(values),
     notifiers,
+    // Where the person can choose to answer from. `ready` means it's set up and its replies are read.
+    places: [
+      ...Object.entries(NOTIFIERS).map(([name, { label }]) => ({ name, label, ready: notifiers.some((n) => n.name === name && Boolean(n.replies)) })),
+      ...PLANNED.map((label) => ({ name: label.toLowerCase(), label, ready: false })),
+    ],
   };
 }
 
 const letter = (index) => String.fromCharCode(65 + index);
 
-export function message(question, { context, replies }) {
+export function message(question, { context, replies, moved }) {
+  const here = moved ? "." : ", or answer in Herdr.";
   const parts = [`An agent is waiting for you (${basename(question.cwd)})`, question.question];
   if (context && question.context) parts.push(question.context);
   if (question.options?.length) {
     parts.push(question.options.map((o, i) => `${replies ? `${letter(i)})` : "-"} ${o.label}${o.description ? `: ${o.description}` : ""}`).join("\n"));
   }
   if (!replies) parts.push("Answer in Herdr. Replies here aren't read.");
-  else if (question.options?.length) parts.push("Reply to this message with a letter or your own answer, or answer in Herdr.");
-  else parts.push("Reply to this message with your answer, or answer in Herdr.");
+  else if (question.options?.length) parts.push(`Reply to this message with a letter or your own answer${here}`);
+  else parts.push(`Reply to this message with your answer${here}`);
   return parts.join("\n\n");
 }
 

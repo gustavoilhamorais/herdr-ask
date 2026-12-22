@@ -69,12 +69,17 @@ function publish(question) {
 async function notify(question, notifier, remote) {
   const { name, label, send, replies } = notifier;
   const since = Date.now();
+  const channel = remote.channels[name] = { state: "sending", nudge: new AbortController() };
   let ok = true;
   try {
-    const id = await send(message(question, { context: config.context, replies: Boolean(replies) }));
+    const id = await send(message(question, { context: config.context, replies: Boolean(replies), moved: question.moved === name }));
+    channel.state = "sent";
     if (replies && mine.has(question.id)) listen(question, notifier, { id, since }, remote);
   } catch (e) {
     ok = false;
+    channel.state = "failed";
+    // The card comes back, so the question can still be answered.
+    if (question.moved === name) question.moved = null;
     console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`);
   }
   // Answered meanwhile: publishing again would bring the card back.
@@ -83,17 +88,45 @@ async function notify(question, notifier, remote) {
   try { publish(question); } catch (e) { console.error(`herdr-ask: ${e.message}`); }
 }
 
+// The person chose to answer from elsewhere: the card hides, and the question goes there now.
+function move(question, to, remote) {
+  const notifier = config.notifiers.find((n) => n.name === to && n.replies);
+  if (!notifier) {
+    question.notices.push({ label: String(to), ok: false, at: Date.now() });
+    return publish(question);
+  }
+  question.moved = to;
+  question.notified_at ??= Date.now();
+  publish(question);
+  const channel = remote.channels[to];
+  if (!channel || channel.state === "failed") notify(question, notifier, remote);
+  // Already there: don't send it twice, but check often again.
+  else channel.nudge.abort();
+}
+
 // Looks for a reply until the question closes. Finding none and failing to look both slow it down.
 async function listen(question, notifier, sent, remote) {
   const { name, replies } = notifier;
   const { signal } = remote.stop;
+  const channel = remote.channels[name];
   const voice = { seen: new Set(), hinted: false };
+  let reacted = false;
   for (let attempt = 1; !signal.aborted; attempt++) {
     try {
-      await sleep(interval(attempt), undefined, { signal });
+      await sleep(interval(attempt), undefined, { signal: AbortSignal.any([signal, channel.nudge.signal]) }).catch(() => {});
+      if (signal.aborted) return;
+      if (channel.nudge.signal.aborted) {
+        channel.nudge = new AbortController();
+        attempt = 0;
+      }
       for (const reply of await replies(sent.since, signal)) {
         if (signal.aborted) return;
-        if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
+        if (reply.reaction) {
+          // A thumbs up could mean any option, or just "seen": ask instead of guessing.
+          if (reacted || !sent.id || reply.quoted !== sent.id) continue;
+          reacted = true;
+          tell(notifier, REACTION);
+        } else if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
         else remote.answer ??= match(question, reply, { ...sent, overlap: remote.overlap });
         if (remote.answer) return;
       }
@@ -103,32 +136,33 @@ async function listen(question, notifier, sent, remote) {
   }
 }
 
-const UNUSABLE = "I couldn't use your voice note. Reply in text or answer in Herdr.";
+const unusable = (question) => `I couldn't use your voice note. Reply in text${question.moved ? "" : " or answer in Herdr"}.`;
+const REACTION = "A reaction doesn't count as an answer. Reply to the question with text or a letter.";
 const HINT = "To answer with a voice note, swipe the question and reply to it.";
 
+const tell = ({ name, send }, text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
+
 // Only voice notes that reply to the question are downloaded and transcribed. Others may be private.
-async function hear(question, { name, send, audio }, reply, sent, remote, voice) {
+async function hear(question, notifier, reply, sent, remote, voice) {
   if (voice.seen.has(reply.id)) return;
   voice.seen.add(reply.id);
-  const tell = (text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
-
   if (!reply.quoted || reply.quoted !== sent.id) {
     if (reply.quoted || voice.hinted || !alone(reply, { ...sent, overlap: remote.overlap })) return;
     voice.hinted = true;
-    tell(config.transcribe ? HINT : UNUSABLE);
+    tell(notifier, config.transcribe ? HINT : unusable(question));
     return;
   }
   const { signal } = remote.stop;
   let text = "";
   try {
-    if (config.transcribe) text = await config.transcribe(await audio(reply), signal);
+    if (config.transcribe) text = await config.transcribe(await notifier.audio(reply), signal);
   } catch (e) {
     if (!signal.aborted) console.error(`herdr-ask: transcribing failed: ${e.code ?? e.cause?.code ?? e.name}`);
   }
   // Answered in Herdr meanwhile.
   if (signal.aborted) return;
   if (text) remote.answer ??= { ...match(question, { ...reply, text }, sent), voice: true };
-  tell(text ? `Got it: "${text}"` : UNUSABLE);
+  tell(notifier, text ? `Got it: "${text}"` : unusable(question));
 }
 
 // Remembers when other questions, from any chat, were also waiting outside Herdr.
@@ -150,19 +184,27 @@ async function ask(input, signal) {
     pid: process.pid,
     created_at: Date.now(),
     notices: [],
+    places: config.places,
+    moved: null,
   };
   mine.add(id);
   publish(question);
-  const remote = { stop: new AbortController(), answer: null, overlap: null };
+  const remote = { stop: new AbortController(), answer: null, overlap: null, channels: {} };
+  let ignored = false;
   try {
     for (;;) {
       signal?.throwIfAborted();
       const answer = readJson(answerFile(id));
-      if (answer) return answer;
-      if (config.notifiers.length && !question.notified_at && Date.now() - question.created_at >= config.after) {
-        question.notified_at = Date.now();
+      if (answer?.status === "moved") {
+        // The card stays hidden while either file says so, so publish before removing this one.
+        move(question, answer.to, remote);
+        fs.rmSync(answerFile(id), { force: true });
+      } else if (answer) return answer;
+      if (config.notifiers.length && !ignored && !question.moved && Date.now() - question.created_at >= config.after) {
+        ignored = true;
+        question.notified_at ??= Date.now();
         publish(question);
-        for (const notifier of config.notifiers) notify(question, notifier, remote);
+        for (const notifier of config.notifiers) if (!remote.channels[notifier.name]) notify(question, notifier, remote);
       }
       if (question.notified_at) trackOverlap(question, remote);
       if (remote.answer) return remote.answer;
@@ -176,7 +218,7 @@ async function ask(input, signal) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.4.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.5.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:

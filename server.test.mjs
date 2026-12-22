@@ -439,3 +439,88 @@ describe("voice notes", { concurrency: true }, () => {
     assert.ok(gone());
   });
 });
+
+describe("reply from somewhere else", { concurrency: true }, () => {
+  const LATE = ["--notify-after", "1h"];
+  const ready = (q) => q.places.filter((p) => p.ready).map((p) => p.name);
+
+  test("only places that are set up and read replies can be picked", async (t) => {
+    const w = fakeChat(t);
+    for (const [args, expected] of [[[], []], [[...w.args, ...LATE], []], [[...w.args, ...LATE, "--notify-replies"], ["wacli"]]]) {
+      const s = await setup(t, undefined, args);
+      const call = s.ask({ question: "A" });
+      call.catch(() => {});
+      await until(() => s.questions().length === 1);
+      const [q] = s.questions();
+      assert.deepEqual(ready(q), expected);
+      assert.deepEqual(q.places.map((p) => p.label), ["WhatsApp", "Telegram", "Slack", "Discord", "Email", "Buzz"]);
+      if (expected.length) continue;
+      // A place that isn't ready leaves the card where it is.
+      s.answer(q.id, { status: "moved", to: "wacli" });
+      await until(() => s.questions()[0].notices.length === 1 && !s.list("answers").length);
+      assert.equal(s.questions()[0].moved, null);
+      assert.equal(w.sends().length, 0);
+    }
+  });
+
+  test("it's sent at once, hidden, and answered from there", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, ...LATE, "--notify-replies"]);
+    const call = s.ask({ question: "A", options: OPTIONS });
+    await until(() => s.questions().length === 1);
+    s.answer(s.questions()[0].id, { status: "moved", to: "wacli" });
+    await until(() => s.questions()[0].notices.length === 1);
+    assert.equal(s.questions()[0].moved, "wacli");
+    assert.deepEqual(s.list("answers"), []);
+    assert.equal(w.sends().length, 1);
+    assert.doesNotMatch(w.texts()[0], /answer in Herdr/);
+    w.inbox([{ Text: "b" }]);
+    assert.deepEqual(parse(await call), { status: "answered", choice: "No" });
+    assert.deepEqual(s.list("pending"), []);
+  });
+
+  test("already sent there: it isn't sent twice, and replies are checked right away", async (t) => {
+    const w = fakeChat(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.ask({ question: "A", options: OPTIONS });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    w.inbox([{ Text: "a" }]);
+    s.answer(s.questions()[0].id, { status: "moved", to: "wacli" });
+    const start = Date.now();
+    assert.deepEqual(parse(await call), { status: "answered", choice: "Yes" });
+    assert.ok(Date.now() - start < 4000);
+    assert.equal(w.sends().length, 1);
+  });
+
+  test("can't be sent: the card comes back, can be answered, or tried again", async (t) => {
+    const w = fakeWacli(t, "process.exit(1)");
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.ask({ question: "A" });
+    await until(() => s.questions().length === 1);
+    const { id } = s.questions()[0];
+    for (const n of [1, 2]) {
+      s.answer(id, { status: "moved", to: "wacli" });
+      await until(() => s.questions()[0].notices.length === n);
+      assert.deepEqual([s.questions()[0].moved, s.questions()[0].notices[0].ok, s.list("answers").length], [null, false, 0]);
+    }
+    await sleep(1500);
+    assert.equal(w.calls().length, 2); // The timer doesn't try a third time.
+    s.answer(id, { status: "answered", text: "ok" });
+    assert.deepEqual(parse(await call), { status: "answered", text: "ok" });
+  });
+});
+
+test("a reaction isn't an answer: says so once", async (t) => {
+  const w = fakeChat(t);
+  const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+  const call = s.ask({ question: "A", options: OPTIONS });
+  await until(() => s.questions()[0]?.notices.length === 1);
+  const react = (id, to, emoji = "👍") => ({ MsgID: id, Text: "", ReactionToID: to, ReactionEmoji: emoji });
+  w.inbox([react("R0", "OTHER"), react("R1", "M1", ""), react("R2", "M1"), react("R3", "M1", "❤️")]);
+  await until(() => w.reads().length === 2, 20_000);
+  await sleep(500);
+  assert.equal(w.texts().length, 2);
+  assert.match(w.texts()[1], /reaction doesn't count/);
+  w.inbox([react("R2", "M1"), { Text: "a" }]);
+  assert.deepEqual(parse(await call), { status: "answered", choice: "Yes" });
+});

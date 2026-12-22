@@ -8,12 +8,21 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
+import { configure, message } from "./notify.mjs";
 
 const ROOT = process.env.HERDR_ASK_DIR ?? join(homedir(), ".config/herdr-app/data/ask");
 const PENDING = join(ROOT, "pending");
 const ANSWERS = join(ROOT, "answers");
 const POLL_MS = 300;
 const mine = new Set();
+
+let config;
+try {
+  config = configure(process.argv.slice(2));
+} catch (e) {
+  console.error(`herdr-ask: ${e.message}`);
+  process.exit(1);
+}
 
 const pendingFile = (id) => join(PENDING, `${id}.json`);
 const answerFile = (id) => join(ANSWERS, `${id}.json`);
@@ -49,6 +58,28 @@ function prepare() {
   }
 }
 
+// Temp file, then rename: the mod never sees half a question.
+function publish(question) {
+  const temp = join(ROOT, `.${question.id}.tmp`);
+  fs.writeFileSync(temp, JSON.stringify(question), { mode: 0o600 });
+  fs.renameSync(temp, pendingFile(question.id));
+}
+
+// Never throws and never retries: a send that timed out may have been delivered.
+async function notify(question, { name, label, send }) {
+  let ok = true;
+  try {
+    await send(message(question, config));
+  } catch (e) {
+    ok = false;
+    console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`);
+  }
+  // Answered meanwhile: publishing again would bring the card back.
+  if (!mine.has(question.id)) return;
+  question.notices.push({ label, ok, at: Date.now() });
+  try { publish(question); } catch (e) { console.error(`herdr-ask: ${e.message}`); }
+}
+
 async function ask(input, signal) {
   const id = randomUUID();
   const question = {
@@ -57,16 +88,20 @@ async function ask(input, signal) {
     cwd: process.env.CLAUDE_PROJECT_DIR ?? process.cwd(),
     pid: process.pid,
     created_at: Date.now(),
+    notices: [],
   };
-  const temp = join(ROOT, `.${id}.tmp`);
-  fs.writeFileSync(temp, JSON.stringify(question), { mode: 0o600 });
   mine.add(id);
-  fs.renameSync(temp, pendingFile(id));
+  publish(question);
+  let notified = false;
   try {
     for (;;) {
       signal?.throwIfAborted();
       const answer = readJson(answerFile(id));
       if (answer) return answer;
+      if (!notified && Date.now() - question.created_at >= config.after) {
+        notified = true;
+        for (const notifier of config.notifiers) notify(question, notifier);
+      }
       await sleep(POLL_MS, undefined, { signal });
     }
   } finally {
@@ -76,7 +111,7 @@ async function ask(input, signal) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.1.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.2.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:

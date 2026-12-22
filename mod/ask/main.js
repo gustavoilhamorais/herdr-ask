@@ -16,6 +16,7 @@ const ANSWERS = `${ROOT}/answers`;
 const SAMPLE = {
   id: "sample", question: "Merge the PR?", context: "All seven gates passed.", terminal: "t0", cwd: "/tmp/sample",
   options: [{ label: "Merge", description: "Starts the deploy" }, { label: "Wait" }], created_at: 0,
+  notices: [{ label: "WhatsApp", ok: true, at: 0 }, { label: "Slack", ok: false, at: 0 }],
 };
 
 function find(node, id) {
@@ -26,6 +27,10 @@ function find(node, id) {
   }
   return null;
 }
+const clock = (ms) => {
+  const d = new Date(ms);
+  return [d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
+};
 const sidebarWidth = () => find(layout(), "sidebar")?.size?.px ?? 250;
 
 export default class Ask extends View {
@@ -65,7 +70,8 @@ export default class Ask extends View {
       } catch { /* withdrawn while reading */ }
     }
     queue.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
-    if (queue.map((q) => q.id).join() === this.queue.map((q) => q.id).join()) return;
+    const state = (list) => list.map((q) => `${q.id}:${q.notices?.length ?? 0}`).join();
+    if (state(queue) === state(this.queue)) return;
     this.show(queue);
     cx.notify();
   }
@@ -153,6 +159,8 @@ export default class Ask extends View {
           .bg(ready ? t.solid : t.raised).text_color(ready ? t.solid_foreground : t.dim)
           .when(ready, (el) => el.cursor_pointer().on_click((_e, cx) => this.send(cx)))
           .child("Send")))
+      .children((q.notices ?? []).map((n) => div().text_size(11).text_color(n.ok ? t.dim : t.blocked)
+        .child(n.ok ? `Sent to ${n.label} ${clock(n.at)}` : `Couldn't send to ${n.label}`)))
       .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
       .child(h_flex().justify_between()
         .child(agent ? link("ask-go", "Go to chat", () => {

@@ -8,7 +8,8 @@ It has two parts:
 - **An MCP server** (`server.mjs`) with one tool, `ask_human`.
 - **A Herdr mod** (`mod/ask`) that draws the card.
 
-They talk through files in `~/.config/herdr-app/data/ask`, on your machine only.
+They talk through files in `~/.config/herdr-app/data/ask`, on your machine only. If you turn on a
+[notifier](#notifiers), questions you don't answer in time are also sent somewhere else, such as WhatsApp.
 
 Unofficial project. Developed on Linux with herdr-app 0.1.21 and Claude Code.
 
@@ -71,6 +72,62 @@ It returns one of:
 { "status": "dismissed" }
 ```
 
+## Notifiers
+
+A notifier tells you elsewhere that a question is waiting. It's off unless you add its arguments after
+`server.mjs` in the `args` of your MCP config:
+
+```json
+"args": ["/path/to/herdr-ask/server.mjs", "--notify", "wacli", "--wacli-to", "15550100"]
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--notify <name>` | Turns a notifier on. Repeat it for more than one. |
+| `--notify-after <time>` | How long to wait first: `30s`, `10m`, `1h`. Default `10m`. |
+| `--notify-context` | Also sends the question's `context`. |
+
+- **The question, its options and the project folder's name leave your machine.** `context` stays out by
+  default because it may hold private details.
+- Each question is sent once, and not at all if you answer or dismiss it first. The card stays open and
+  shows whether the message was sent. Failed sends aren't retried.
+- It's one-way: answer in Herdr. Replies to the message aren't read.
+- Only your config sets the destination. The agent can't see or change it.
+- A mistake in these arguments stops the server at start, with the reason on stderr.
+
+### WhatsApp (`wacli`)
+
+Sends through [wacli](https://github.com/openclaw/wacli), which must already be signed in.
+
+| Argument | Meaning |
+| --- | --- |
+| `--wacli-to <recipient>` | Phone number with country code, or a JID. Required. |
+| `--wacli-command <command>` | How to run wacli. Default `wacli`. Split on spaces and run without a shell, for example `docker exec my-container wacli`. |
+
+WhatsApp may not alert you to messages sent from your own account, so send from a second one.
+
+### Add a notifier
+
+Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`. It exports:
+
+- `label`: the name shown on the card.
+- `options`: its arguments, in the format of Node's `util.parseArgs`, prefixed with its name.
+- `create(values)`: checks the arguments, throws if one is missing, and returns `async send(text)`,
+  which throws if the message wasn't sent.
+
+Read tokens and passwords from environment variables, not arguments: other programs can see arguments.
+
+## Roadmap
+
+- [x] WhatsApp, through wacli
+- [ ] Telegram
+- [ ] Slack
+- [ ] Discord
+- [ ] Email (SMTP)
+- [ ] Buzz
+- [ ] Answering from the notification
+- [ ] Richer cards with [json-render](https://github.com/vercel-labs/json-render)
+
 ## Good to know
 
 - Several questions queue, oldest first.
@@ -84,6 +141,7 @@ It returns one of:
 npm test                                         # the server
 herdr-app check ~/.config/herdr-app/mods/ask     # the mod
 node try.mjs                                     # sends three sample questions to your sidebar
+node try.mjs 2 --notify wacli --notify-after 5s --wacli-to 15550100   # one question, with a notifier
 ```
 
 ## License

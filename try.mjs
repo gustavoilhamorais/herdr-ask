@@ -4,7 +4,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 
 const client = new Client({ name: "try", version: "1" });
 await client.connect(new StdioClientTransport({
-  command: process.execPath, args: [new URL("server.mjs", import.meta.url).pathname], env: process.env,
+  command: process.execPath, args: [new URL("server.mjs", import.meta.url).pathname, ...process.argv.slice(3)], env: process.env,
 }));
 const all = [
   { question: "Test 1 of 3: pick any option", context: "Checks that a click comes back to the agent.",
@@ -13,7 +13,7 @@ const all = [
     options: [{ label: "Option A" }, { label: "Option B" }] },
   { question: "Test 3 of 3: press Dismiss" },
 ];
-// `node try.mjs 2` sends only the second one.
+// `node try.mjs 2` sends only the second one; anything after the number goes to the server.
 const only = Number(process.argv[2]);
 const samples = only ? [all[only - 1]] : all;
 await Promise.all(samples.map(async (q, i) => {

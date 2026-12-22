@@ -1,0 +1,22 @@
+{
+  "name": "herdr-ask",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server: agents ask a person through a card in the Herdr sidebar",
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.11"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gustavoilhamorais/herdr-ask.git"
+  }
+}

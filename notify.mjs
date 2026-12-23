@@ -3,12 +3,13 @@
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { openFence, split } from "./markdown.mjs";
+import * as buzz from "./notifiers/buzz.mjs";
 import * as wacli from "./notifiers/wacli.mjs";
 import * as transcription from "./transcribe.mjs";
 
-const NOTIFIERS = { wacli };
+const NOTIFIERS = { wacli, buzz };
 // Shown on the card as not set up. Move one to NOTIFIERS when it exists.
-const PLANNED = ["Telegram", "Slack", "Discord", "Email", "Buzz"];
+const PLANNED = ["Telegram", "Slack", "Discord", "Email"];
 const UNITS = { s: 1000, m: 60_000, h: 3_600_000 };
 
 function parseDelay(text) {
@@ -33,8 +34,8 @@ export function configure(argv) {
   const notifiers = [...new Set(values.notify)].map((name) => {
     if (!Object.hasOwn(NOTIFIERS, name)) throw new Error(`unknown notifier "${name}" (available: ${Object.keys(NOTIFIERS).join(", ")})`);
     const { send, replies, audio } = NOTIFIERS[name].create(values);
-    const { label, limit = Infinity, format = (text) => text } = NOTIFIERS[name];
-    return { name, label, limit, send: (markdown) => send(format(markdown)), audio, replies: values["notify-replies"] ? replies : undefined };
+    const { label, limit = Infinity, format = (text) => text, swipe = true } = NOTIFIERS[name];
+    return { name, label, limit, swipe, send: (markdown) => send(format(markdown)), audio, replies: values["notify-replies"] ? replies : undefined };
   });
   if (values["notify-replies"] && !notifiers.some((n) => n.replies)) {
     throw new Error("--notify-replies needs a notifier that can read replies, such as --notify wacli");
@@ -55,7 +56,7 @@ export function configure(argv) {
 const letter = (index) => String.fromCharCode(65 + index);
 
 /** The question as Markdown messages of up to `limit` characters. The last one has the options and how to answer. */
-export function messages(question, { context, replies, moved, limit = Infinity }) {
+export function messages(question, { context, replies, moved, limit = Infinity, swipe = true }) {
   const here = moved ? "." : ", or answer in Herdr.";
   const step = question.step ? `, question ${question.step.number} of ${question.step.of}` : "";
   const start = [`**An agent is waiting for you** (\`${basename(question.cwd)}\`${step})`];
@@ -72,7 +73,7 @@ export function messages(question, { context, replies, moved, limit = Infinity }
   }
   if (!replies) end.push("_Answer in Herdr. Replies here aren't read._");
   else if (question.kind) {
-    end.push(`_Swipe this message and reply with a letter${here} Any other answer is a no, and tells the agent why. React with 👍 to ${question.kind === "plan" ? "approve, with edits still asking" : "allow it once"}._`);
+    end.push(`_${swipe ? "Swipe this message and reply" : "Reply to this message"} with a letter${here} Any other answer is a no, and tells the agent why. React with 👍 to ${question.kind === "plan" ? "approve, with edits still asking" : "allow it once"}._`);
   } else if (question.options?.length) {
     const letters = question.multiple ? "one or more letters (like A, B)" : "a letter";
     const thumb = question.recommended?.length ? " React with 👍 to pick the recommended." : "";

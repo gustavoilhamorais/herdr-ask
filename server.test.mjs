@@ -12,6 +12,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { answerPermission, settled } from "./approval.mjs";
 import { split } from "./markdown.mjs";
 import { interval, match, messages } from "./notify.mjs";
+import { bytes, challenge, eventId, G, N, number, sha256, signed, times, verify } from "./notifiers/nostr.mjs";
 import { format } from "./notifiers/whatsapp.mjs";
 import { create as createTranscriber } from "./transcribe.mjs";
 
@@ -202,6 +203,8 @@ test("a bad config stops the server", () => {
     [["--notify", "wacli", "--wacli-to", "1", "--notify-replies", "--transcribe-url", "x", "--transcribe-model", "m"], /should look like/],
     [["--notify", "wacli", "--wacli-to", "1", "--transcribe-url", "http://x/v1", "--transcribe-model", "m"], /--notify-replies/],
     [["--transcribe-model", "m"], /--transcribe-url/],
+    [["--notify", "buzz"], /--buzz-to/],
+    [["--notify", "buzz", "--buzz-to", "npub1abc"], /64 hex/],
   ]) {
     const r = spawnSync(process.execPath, [SERVER, ...args], { encoding: "utf8", timeout: 5000 });
     assert.equal(r.status, 1);
@@ -459,7 +462,7 @@ describe("reply from somewhere else", { concurrency: true }, () => {
       await until(() => s.questions().length === 1);
       const [q] = s.questions();
       assert.deepEqual(ready(q), expected);
-      assert.deepEqual(q.places.map((p) => p.label), ["WhatsApp", "Telegram", "Slack", "Discord", "Email", "Buzz"]);
+      assert.deepEqual(q.places.map((p) => p.label), ["WhatsApp", "Buzz", "Telegram", "Slack", "Discord", "Email"]);
       if (expected.length) continue;
       // A place that isn't ready leaves the card where it is.
       s.answer(q.id, { status: "moved", to: "wacli" });
@@ -814,5 +817,130 @@ describe("permissions and plans", { concurrency: true }, () => {
     await call;
     await sleep(2000);
     assert.equal(w.calls().length, 1);
+  });
+});
+
+// A Buzz identity made up for the tests, which signs events as Buzz does.
+function person(name) {
+  let secret = number(sha256(name));
+  const point = times(secret, G);
+  if (point[1] & 1n) secret = N - secret;
+  const pubkey = bytes(point[0]).toString("hex");
+  function sign(fields) {
+    const event = { pubkey, created_at: Math.floor(Date.now() / 1000), ...fields };
+    const id = eventId(event);
+    let nonce = number(sha256(Buffer.concat([bytes(secret), id]))) % N;
+    const R = times(nonce, G);
+    if (R[1] & 1n) nonce = N - nonce;
+    const s = (nonce + challenge(R[0], point[0], id) * secret) % N;
+    return { ...event, id: id.toString("hex"), sig: Buffer.concat([bytes(R[0]), bytes(s)]).toString("hex") };
+  }
+  return { pubkey, sign };
+}
+const ME = person("me"), STRANGER = person("stranger");
+const DM = "0b9c3f0e-0000-4000-8000-000000000001";
+
+// A stand-in for buzz: sends get the ids M1, M2...; reads return what the test put in `inbox`.
+function fakeBuzz(t, publish = `console.log(JSON.stringify({ accepted: true, event_id: "M" + lines.filter((l) => l[1] === "publish").length }))`) {
+  const w = fakeWacli(t, `
+    const lines = fs.readFileSync(log, "utf8").split("\\n").filter(Boolean).map((l) => JSON.parse(l));
+    if (process.argv.includes("open")) console.log(JSON.stringify({ accepted: true, dm_id: ${JSON.stringify(DM)} }));
+    else if (process.argv.includes("publish")) ${publish};
+    else console.log(fs.readFileSync(log + ".inbox", "utf8"));`);
+  const inbox = (...events) => fs.writeFileSync(`${w.log}.inbox`, JSON.stringify(events));
+  inbox();
+  const command = w.args.at(-1);
+  const sends = () => w.calls().filter((c) => c[1] === "publish");
+  return {
+    ...w, inbox, sends,
+    args: ["--notify", "buzz", "--notify-after", "1s", "--buzz-to", ME.pubkey, "--buzz-command", command],
+    texts: () => sends().map((c) => c.at(-1).slice("--content=".length)),
+    reads: () => w.calls().filter((c) => c[1] === "query").map((c) => JSON.parse(c[2])),
+  };
+}
+const said = (who, content, quoted, fields) => who.sign({ kind: 9, content, tags: [["h", DM], ...(quoted ? [["e", quoted, "", "reply"]] : [])], ...fields });
+const reacted = (who, emoji, to) => who.sign({ kind: 7, content: emoji, tags: [["e", to]] });
+
+describe("Buzz", { concurrency: true }, () => {
+  test("signatures are checked as BIP-340 says", () => {
+    // From the BIP's own test vectors: one good, then the same with its message negated.
+    const key = Buffer.from("dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659", "hex");
+    const message = Buffer.from("243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89", "hex");
+    assert.ok(verify(key, message, Buffer.from("6896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a", "hex")));
+    assert.ok(!verify(key, message, Buffer.from("1fa62e331edbc21c394792d2ab1100a7b432b013df3f6ff4f99fcb33e0e1515f28890b3edb6e7189b630448b515ce4f8622a954cfe545735aaea5134fccdb2bd", "hex")));
+    // Signed by the real buzz CLI and returned by a local relay, with a key made for this.
+    const real = { kind: 9, created_at: 1797989442, content: "**Merge?** @types/node \"q\" é 👍\n\n```sh\nls\n```",
+      pubkey: "65360fe5958adf43870fed672b761912a8628bf45164352a6878191435b212f5",
+      id: "477b4edf817eda85954d39e7002ee0447202de3f3166a9d0cbae80ee1246daff",
+      sig: "5e10d25fe73775f171c778c48adc9cd886e234aea49c722076d4b93cffbf3341e099a8d84c0fe921a0615831a17bc0dc43e9fbfe0f0af8129d634347e25a6b4c",
+      tags: [["h", "67cf27fd-2bf9-4054-9d47-62e78a11b941"], ["p", "5c55979101f35fc398bd58555979dfe58efc396e4edd3b88ce6ddac6e58c50d2"]] };
+    assert.ok(signed(real));
+    for (const change of [{ content: "yes" }, { kind: 7 }, { created_at: 1 }, { tags: [] }, { pubkey: ME.pubkey }, { sig: "0".repeat(128) }, { sig: undefined }]) {
+      assert.ok(!signed({ ...real, ...change }), JSON.stringify(change));
+    }
+  });
+
+  test("an ignored question goes to the person's DM, as written", async (t) => {
+    const w = fakeBuzz(t);
+    const s = await setup(t, undefined, w.args);
+    const call = s.ask({ question: `Install @types/node? ${TRICKY}`, options: [{ label: "Yes" }] });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    assert.deepEqual(w.calls()[0], ["dms", "open", "--pubkey", ME.pubkey]);
+    assert.deepEqual(w.sends()[0].slice(0, -1), ["raw", "publish", "--kind", "9", "--tag", `["h","${DM}"]`, "--tag", `["p","${ME.pubkey}"]`]);
+    assert.match(w.texts()[0], /Install @types\/node\? --help "quotes"[^]*Replies here aren't read/);
+    s.answer(s.questions()[0].id, { status: "dismissed" });
+    await call;
+    assert.equal(w.reads().length, 0);
+  });
+
+  test("only a reply the person signed answers", async (t) => {
+    const w = fakeBuzz(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.ask({ question: "A", options: OPTIONS });
+    await until(() => w.reads().length === 1, 20_000);
+    const [messageFilter, reactionFilter] = w.reads()[0];
+    assert.deepEqual([messageFilter.kinds, messageFilter["#h"], messageFilter.authors], [[9], [DM], [ME.pubkey]]);
+    assert.deepEqual([reactionFilter.kinds, reactionFilter["#e"], reactionFilter.authors], [[7], ["M1"], [ME.pubkey]]);
+    const forged = [
+      said(STRANGER, "a", "M1"),
+      { ...said(STRANGER, "a", "M1"), pubkey: ME.pubkey },
+      { ...said(ME, "b", "M1"), content: "a" },
+      { ...reacted(STRANGER, "👍", "M1"), pubkey: ME.pubkey },
+      said(ME, "a", "M1", { tags: [["h", "another-channel"], ["e", "M1", "", "reply"]] }),
+      said(ME, "![image](x)", "M1", { tags: [["h", DM], ["e", "M1", "", "reply"], ["imeta", "url x"]] }),
+    ];
+    w.inbox(...forged);
+    const seen = w.reads().length;
+    await until(() => w.reads().length >= seen + 2, 30_000);
+    assert.equal(s.questions().length, 1);
+    w.inbox(...forged, said(ME, "b", "M1"));
+    assert.deepEqual(parse(await call), { status: "answered", choice: "No" });
+  });
+
+  test("a permission: a stray letter doesn't approve; a thumbs up does", async (t) => {
+    const w = fakeBuzz(t);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.permit({ tool_name: "Bash", tool_input: { command: "ls" } });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    assert.match(w.texts()[0], /```sh\nls\n```[^]*_Reply to this message with a letter/);
+    w.inbox(said(ME, "a"));
+    await until(() => w.texts().length === 2, 20_000);
+    assert.equal(w.texts()[1], "To approve or deny, reply to the message itself.");
+    assert.equal(s.questions().length, 1);
+    w.inbox(said(ME, "a"), reacted(ME, "👍", "M1"));
+    assert.equal(parse(await call).hookSpecificOutput.decision.behavior, "allow");
+    await until(() => w.texts().length === 3);
+    assert.equal(w.texts()[2], "Got it: **Allow once**\nRun this command?");
+  });
+
+  test("a message Buzz doesn't accept: the card says so and still works", async (t) => {
+    const w = fakeBuzz(t, `console.log(JSON.stringify({ accepted: false, message: "no" }))`);
+    const s = await setup(t, undefined, [...w.args, "--notify-replies"]);
+    const call = s.ask({ question: "A" });
+    await until(() => s.questions()[0]?.notices.length === 1);
+    assert.equal(s.questions()[0].notices[0].ok, false);
+    assert.match(s.errors(), /buzz failed/);
+    s.answer(s.questions()[0].id, { status: "answered", text: "ok" });
+    assert.equal(parse(await call).text, "ok");
   });
 });

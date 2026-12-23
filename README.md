@@ -261,7 +261,7 @@ as with `docker exec`, that file is inside the container, which then needs `cat`
 ### Buzz (`buzz`)
 
 Sends a direct message on [Buzz](https://github.com/block/buzz), through its
-[`buzz` CLI](https://github.com/block/buzz/tree/main/crates/buzz-cli).
+[`buzz` CLI](https://github.com/block/buzz/tree/main/crates/buzz-cli), which needs its `raw` commands.
 
 | Argument | Meaning |
 | --- | --- |

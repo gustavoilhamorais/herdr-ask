@@ -66,9 +66,17 @@ export const eventId = ({ pubkey, created_at, kind, tags, content }) => sha256(J
 
 const hex = (value, length) => typeof value === "string" && value.length === length && /^[0-9a-f]*$/.test(value);
 
+// Every check reads the same replies again, and a signature takes tens of milliseconds.
+const verified = new Set();
+
 /** Whether `event` is whole and was signed by `event.pubkey`. */
 export function signed(event) {
   if (!hex(event?.pubkey, 64) || !hex(event.sig, 128)) return false;
   const id = eventId(event);
-  return id.toString("hex") === event.id && verify(Buffer.from(event.pubkey, "hex"), id, Buffer.from(event.sig, "hex"));
+  // The id is made from the content, so it's checked every time.
+  if (id.toString("hex") !== event.id) return false;
+  if (verified.has(event.id + event.sig)) return true;
+  const ok = verify(Buffer.from(event.pubkey, "hex"), id, Buffer.from(event.sig, "hex"));
+  if (ok) verified.add(event.id + event.sig);
+  return ok;
 }

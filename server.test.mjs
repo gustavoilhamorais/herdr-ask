@@ -459,7 +459,7 @@ describe("reply from somewhere else", { concurrency: true }, () => {
       await until(() => s.questions().length === 1);
       const [q] = s.questions();
       assert.deepEqual(ready(q), expected);
-      assert.deepEqual(q.places.map((p) => p.label), ["WhatsApp", "Telegram", "Slack", "Discord", "Email", "Buzz"]);
+      assert.deepEqual(q.places.map((p) => p.label), ["WhatsApp", "Buzz", "Telegram", "Slack", "Discord", "Email"]);
       if (expected.length) continue;
       // A place that isn't ready leaves the card where it is.
       s.answer(q.id, { status: "moved", to: "wacli" });

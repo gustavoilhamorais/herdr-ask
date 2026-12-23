@@ -73,13 +73,13 @@ function publish(question) {
 
 // Never throws and never retries: a send that timed out may have been delivered.
 async function notify(question, notifier, remote) {
-  const { name, label, send, replies, limit } = notifier;
+  const { name, label, send, replies, limit, swipe } = notifier;
   const since = Date.now();
   const channel = remote.channels[name] = { state: "sending", nudge: new AbortController() };
   let ok = true;
   try {
     const ids = [];
-    for (const part of messages(question, { context: config.context, replies: Boolean(replies), moved: question.moved === name, limit })) {
+    for (const part of messages(question, { context: config.context, replies: Boolean(replies), moved: question.moved === name, limit, swipe })) {
       if (!mine.has(question.id)) return;
       ids.push(await send(part));
     }
@@ -137,7 +137,7 @@ async function listen(question, notifier, sent, remote) {
           // Other reactions could mean anything: ask instead of guessing.
           if (!remote.answer && !reacted && sent.ids.includes(reply.quoted)) {
             reacted = true;
-            tell(notifier, question.kind ? APPROVE_THUMB : question.recommended?.length ? ONLY_THUMB : REACTION);
+            tell(notifier, question.kind ? approveThumb(notifier) : question.recommended?.length ? ONLY_THUMB : REACTION);
           }
         } else if (reply.audio) await hear(question, notifier, reply, sent, remote, voice);
         else {
@@ -146,7 +146,7 @@ async function listen(question, notifier, sent, remote) {
           // It would have answered a question, so say why it didn't answer this.
           if (!remote.answer && question.kind && !swiped && match({ ...question, kind: undefined }, reply, heard)) {
             swiped = true;
-            tell(notifier, SWIPE);
+            tell(notifier, howToApprove(notifier));
           }
         }
         if (remote.answer) {
@@ -177,8 +177,8 @@ function confirmation(question, answer) {
 const unusable = (question) => `I couldn't use your voice note. Reply in text${question.moved ? "" : " or answer in Herdr"}.`;
 const REACTION = "A reaction doesn't count as an answer. Reply to the question with text or a letter.";
 const ONLY_THUMB = "Only 👍 counts, for the recommended option. For anything else, reply to the question with text or a letter.";
-const APPROVE_THUMB = "Only 👍 on the last message counts, and it approves once. For anything else, swipe that message and reply.";
-const SWIPE = "To approve or deny, swipe the message and reply to it.";
+const approveThumb = ({ swipe }) => `Only 👍 on the last message counts, and it approves once. For anything else, ${swipe ? "swipe that message and reply" : "reply to that message"}.`;
+const howToApprove = ({ swipe }) => `To approve or deny, ${swipe ? "swipe the message and reply to it" : "reply to the message itself"}.`;
 const HINT = "To answer with a voice note, swipe the question and reply to it.";
 
 const tell = ({ name, send }, text) => send(text).catch((e) => console.error(`herdr-ask: ${name} failed: ${e.code ?? e.name}`));
@@ -268,7 +268,7 @@ async function ask(input, signal, previous) {
 
 prepare();
 
-const server = new McpServer({ name: "herdr-ask", version: "0.7.0" });
+const server = new McpServer({ name: "herdr-ask", version: "0.8.0" });
 server.registerTool("ask_human", {
   title: "Ask the person",
   description:

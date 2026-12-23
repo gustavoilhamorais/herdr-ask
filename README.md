@@ -11,7 +11,7 @@ It has two parts:
 - **A Herdr mod** (`mod/ask`) that draws the card.
 
 They talk through files in `~/.config/herdr-app/data/ask`, on your machine only. If you turn on a
-[notifier](#notifiers), questions you don't answer in time are also sent somewhere else, such as WhatsApp.
+[notifier](#notifiers), questions you don't answer in time are also sent somewhere else, such as WhatsApp or Buzz.
 
 Unofficial project. Developed on Linux with herdr-app 0.1.21 and Claude Code.
 
@@ -178,7 +178,7 @@ A notifier tells you elsewhere that a question is waiting. It's off unless you a
 
 With `--notify-replies`, you can answer from the notification or in Herdr. The first answer wins.
 
-- **Reply to the message itself** (on WhatsApp, swipe it) with an option's letter or your own answer.
+- **Reply to the message itself** (on WhatsApp, swipe it; on Buzz, reply in its thread) with an option's letter or your own answer.
 - **React to it with 👍** to pick the recommended option.
 - **A letter or option name on its own** also works, as long as no other question was waiting at the time.
 - Anything else you write in that chat is ignored. For audio, see [Voice notes](#voice-notes).
@@ -207,12 +207,12 @@ Leaving your desk? Pick a place under **Reply from…** on the card and press **
 the question goes there right away, without waiting for `--notify-after`. If it was already sent there, it
 isn't sent again.
 
-- Places that aren't set up are listed but can't be picked. WhatsApp needs `--notify-replies`.
+- Places that aren't set up are listed but can't be picked. WhatsApp and Buzz need `--notify-replies`.
 - After that, you answer from there only. If it can't be sent, the card comes back.
 
 ### Voice notes
 
-You can also answer by voice, with any service that offers OpenAI's transcription API
+On WhatsApp, you can also answer by voice, with any service that offers OpenAI's transcription API
 (`POST /audio/transcriptions`), on your machine or remote. Add these to `--notify-replies`:
 
 | Argument | Meaning |
@@ -258,6 +258,33 @@ person's number or JID, not a group or a name. Only that chat is read, in wacli'
 Voice notes go through a temporary file that is deleted right away. If `--wacli-command` ends in ` wacli`,
 as with `docker exec`, that file is inside the container, which then needs `cat` and `rm`.
 
+### Buzz (`buzz`)
+
+Sends a direct message on [Buzz](https://github.com/block/buzz), through its
+[`buzz` CLI](https://github.com/block/buzz/tree/main/crates/buzz-cli).
+
+| Argument | Meaning |
+| --- | --- |
+| `--buzz-to <pubkey>` | Your pubkey, as 64 hex characters, not `npub`. `buzz users get --name "Your Name"` shows it. Required. |
+| `--buzz-command <command>` | How to run the CLI. Default `buzz`. Split on spaces and run without a shell. |
+
+The CLI sends from a key of its own, which can't be yours: you can't message yourself. Set it and your relay in the
+`env` of your MCP config, along with anything else your CLI needs, and keep that file private:
+
+```json
+"env": { "BUZZ_PRIVATE_KEY": "nsec1...", "BUZZ_RELAY_URL": "https://relay.example.com" }
+```
+
+Without `BUZZ_PRIVATE_KEY`, the CLI may sign as the Buzz desktop app's user, which is usually you.
+
+- Only messages and reactions signed with your key count. herdr-ask checks each signature itself, so the relay can't
+  answer for you.
+- **Anyone who has your key can answer your agent**, and so can a program on your machine that the Buzz desktop app
+  lets sign as you.
+- Direct messages aren't end-to-end encrypted: the relay stores what's sent. Agents added to the conversation can read it,
+  but not answer.
+- Voice notes aren't supported, because Buzz doesn't take audio uploads.
+
 ### Add a notifier
 
 Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`, removing it from `PLANNED`. It exports:
@@ -266,6 +293,7 @@ Create `notifiers/<name>.mjs` and list it in `NOTIFIERS` in `notify.mjs`, removi
 - `options`: its arguments, in the format of Node's `util.parseArgs`, prefixed with its name.
 - `format(markdown)`, optional: turns Markdown into the service's own formatting. Every message goes through it.
 - `limit`, optional: the most characters a message should have. Longer ones are split.
+- `swipe`, optional: `false` if you don't swipe a message there to reply to it. Changes the instructions sent.
 - `create(values)`: checks the arguments, throws if one is missing, and returns:
   - `async send(text)`: returns the message's id, or throws if it wasn't sent.
   - `async replies(since, signal)`, optional: returns the messages received since then, oldest first, as
@@ -286,11 +314,11 @@ Read tokens and passwords from environment variables, not arguments: other progr
 - [x] Picking the recommended option with 👍
 - [x] Replacing Claude Code's question form
 - [x] Approving permissions and plans
+- [x] Buzz
 - [ ] Telegram
 - [ ] Slack
 - [ ] Discord
 - [ ] Email (SMTP)
-- [ ] Buzz
 - [ ] Richer cards with [json-render](https://github.com/vercel-labs/json-render)
 
 ## Good to know
